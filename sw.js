@@ -1,6 +1,6 @@
 // Uygulama dosyalarını önbelleğe alır: internet olmadan da açılır.
 // Güncelleme yayınlarken CACHE sürümünü artırın.
-const CACHE = 'davetkar-v1.0.0';
+const CACHE = 'davetkar-v1.0.1';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
