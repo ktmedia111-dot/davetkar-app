@@ -1,0 +1,814 @@
+/* Davetkar Yönetim — rezervasyon, kasa, iş akışı.
+   Veriler cihazda (IndexedDB) tutulur, isteğe bağlı olarak gizli bir GitHub deposundaki data.json ile eşitlenir.
+   Dış kütüphane yok: yıllarca bakım gerektirmeden çalışması için düz JavaScript. */
+'use strict';
+
+const APP_VERSION = '1.0.0';
+const SCHEMA = 1;
+const COLLS = ['customers', 'events', 'payments', 'expenses'];
+const STATUSES = ['Opsiyon', 'Kesin', 'Tamamlandı', 'İptal'];
+const METHODS = ['Nakit', 'Kredi kartı', 'Havale/EFT'];
+const KINDS = ['Kapora', 'Ara ödeme', 'Kalan ödeme', 'İade'];
+
+const DEFAULT_SETTINGS = () => ({
+  updatedAt: 0,
+  bizName: 'Davetkar Event & More',
+  bizPhone: '0505 792 46 83',
+  bizAddress: 'Myvia 414, Bornova / İzmir',
+  eventTypes: ['Kız isteme', 'Söz', 'Nişan', 'Kına', 'Doğum günü', 'After party', 'Özel davet', 'Diğer'],
+  salons: ['Ana salon'],
+  services: [
+    { name: 'Pasta', price: 0 }, { name: 'Dış çekim', price: 0 }, { name: 'Arka fon / dekor', price: 0 },
+    { name: 'Fotoğrafçı', price: 0 }, { name: 'Makyaj', price: 0 }, { name: 'DJ / müzik', price: 0 },
+    { name: 'İkram menüsü', price: 0 }
+  ],
+  expenseCats: ['Kira', 'Personel', 'Malzeme', 'Pasta', 'Dekor / çiçek', 'Fatura', 'Reklam', 'Vergi', 'Diğer'],
+  taskTemplates: {
+    'Genel': ['Kapora alındı', 'Menü ve ikram netleşti', 'Dekor / arka fon planlandı', 'Pasta siparişi verildi',
+      'Ekip ve personel ayarlandı', 'Müşteriye 3 gün önce hatırlatma', 'Salon hazırlığı yapıldı', 'Kalan ödeme alındı'],
+    'Kına': ['Kapora alındı', 'Kına tepsisi ve bindallı hazır', 'Menü ve ikram netleşti', 'Dekor / arka fon planlandı',
+      'Pasta siparişi verildi', 'Müzik listesi alındı', 'Müşteriye 3 gün önce hatırlatma', 'Salon hazırlığı yapıldı', 'Kalan ödeme alındı'],
+    'Kız isteme': ['Kapora alındı', 'Çikolata / çiçek hazırlığı', 'Oturma düzeni planlandı', 'İkram menüsü netleşti',
+      'Müşteriye 3 gün önce hatırlatma', 'Salon hazırlığı yapıldı', 'Kalan ödeme alındı']
+  }
+});
+
+/* ---------- küçük yardımcılar ---------- */
+const $ = (s, el = document) => el.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => ymd(new Date());
+const parseYmd = s => { const [y, m, d] = String(s).split('-').map(Number); return new Date(y, (m || 1) - 1, d || 1); };
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const fmtDate = (s, o = { day: 'numeric', month: 'long', year: 'numeric', weekday: 'short' }) => s ? parseYmd(s).toLocaleDateString('tr-TR', o) : '';
+const monthName = (y, m) => new Date(y, m, 1).toLocaleDateString('tr-TR', { month: 'long', year: 'numeric' });
+const TRY = new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY', maximumFractionDigits: 2, minimumFractionDigits: 0 });
+const money = n => TRY.format(Math.round((Number(n) || 0) * 100) / 100);
+function parseMoney(v) {
+  let s = String(v ?? '').trim().replace(/[\s₺TL]/gi, '');
+  if (!s) return 0;
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+}
+const moneyInput = n => (Number(n) || 0) ? String(n).replace('.', ',') : '';
+function waPhone(p) {
+  let d = String(p || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.startsWith('0')) d = '90' + d.slice(1);
+  if (d.length === 10 && d.startsWith('5')) d = '90' + d;
+  return d;
+}
+const norm = s => String(s || '').toLocaleLowerCase('tr-TR');
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+/* ---------- kalıcı depolama (IndexedDB, olmazsa localStorage) ---------- */
+const KV = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('davetkar', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const tx = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('kv', mode); const st = t.objectStore('kv'); const q = fn(st);
+      t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    });
+  };
+  const ls = {
+    get: async k => { const v = localStorage.getItem('dk:' + k); return v == null ? undefined : JSON.parse(v); },
+    set: async (k, v) => localStorage.setItem('dk:' + k, JSON.stringify(v)),
+    del: async k => localStorage.removeItem('dk:' + k),
+    keys: async () => Object.keys(localStorage).filter(k => k.startsWith('dk:')).map(k => k.slice(3))
+  };
+  const idb = {
+    get: k => tx('readonly', s => s.get(k)),
+    set: (k, v) => tx('readwrite', s => s.put(v, k)),
+    del: k => tx('readwrite', s => s.delete(k)),
+    keys: () => tx('readonly', s => s.getAllKeys())
+  };
+  let impl = idb;
+  return {
+    async init() { try { await open(); } catch (e) { console.warn('IndexedDB yok, localStorage kullanılıyor', e); impl = ls; } },
+    get: k => impl.get(k), set: (k, v) => impl.set(k, v), del: k => impl.del(k), keys: () => impl.keys()
+  };
+})();
+
+/* ---------- durum ---------- */
+let S = emptyState();
+let META = { gh: { owner: '', repo: '', path: 'data.json', token: '' }, lastSync: 0, dirty: false, lastError: '' };
+const UI = { calY: new Date().getFullYear(), calM: new Date().getMonth(), calSel: today(), kasaMonth: today().slice(0, 7), kasaTab: 'ozet', resFilter: 'yaklasan', resStatus: '', q: '' };
+
+function emptyState() { return { schema: SCHEMA, customers: [], events: [], payments: [], expenses: [], settings: DEFAULT_SETTINGS() }; }
+function normalizeState(x) {
+  const s = emptyState();
+  if (!x || typeof x !== 'object') return s;
+  for (const c of COLLS) s[c] = Array.isArray(x[c]) ? x[c].filter(r => r && r.id) : [];
+  s.settings = Object.assign(DEFAULT_SETTINGS(), x.settings || {});
+  return s;
+}
+const live = c => S[c].filter(r => !r.deleted);
+const byId = (c, id) => S[c].find(r => r.id === id && !r.deleted);
+
+let editSeq = 0;
+async function persist(markDirty = true) {
+  if (markDirty) editSeq++;
+  await KV.set('state', S);
+  if (markDirty) { META.dirty = true; await KV.set('meta', META); scheduleSync(); }
+  updateSyncBadge();
+}
+function upsert(c, rec) {
+  rec.updatedAt = Date.now();
+  const i = S[c].findIndex(r => r.id === rec.id);
+  if (i >= 0) S[c][i] = rec; else S[c].push(rec);
+  return persist();
+}
+function remove(c, id) {
+  const r = S[c].find(x => x.id === id); if (!r) return;
+  for (const k of Object.keys(r)) if (!['id'].includes(k)) delete r[k];
+  r.deleted = true; r.updatedAt = Date.now();
+  return persist();
+}
+function saveSettings() { S.settings.updatedAt = Date.now(); return persist(); }
+
+/* son 14 günün günlük yedeği cihazda saklanır */
+async function dailyBackup() {
+  const key = 'bk-' + today();
+  if (!(await KV.get(key))) await KV.set(key, S);
+  const keys = (await KV.keys()).filter(k => String(k).startsWith('bk-')).sort();
+  while (keys.length > 14) await KV.del(keys.shift());
+}
+
+/* ---------- hesaplar ---------- */
+const eventTotal = e => (Number(e.basePrice) || 0) + (e.services || []).reduce((a, s) => a + (Number(s.price) || 0), 0) - (Number(e.discount) || 0);
+const eventPayments = id => live('payments').filter(p => p.eventId === id).sort((a, b) => a.date.localeCompare(b.date));
+const signed = p => p.kind === 'İade' ? -(Number(p.amount) || 0) : (Number(p.amount) || 0);
+const eventPaid = id => eventPayments(id).reduce((a, p) => a + signed(p), 0);
+const eventBalance = e => e.status === 'İptal' ? 0 : eventTotal(e) - eventPaid(e.id);
+const taskProgress = e => { const t = e.tasks || []; return t.length ? Math.round(100 * t.filter(x => x.done).length / t.length) : 0; };
+const custOf = e => byId('customers', e.customerId) || { name: '(müşteri silinmiş)', phone: '' };
+const evTitle = e => `${custOf(e).name} · ${e.type}`;
+const sortEv = (a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || ''));
+const toMin = t => { if (!t) return null; const [h, m] = t.split(':').map(Number); return h * 60 + (m || 0); };
+function conflicts(ev) {
+  const s1 = toMin(ev.start) ?? 0, e1raw = toMin(ev.end) ?? 24 * 60, e1 = e1raw <= s1 ? e1raw + 1440 : e1raw;
+  return live('events').filter(o => o.id !== ev.id && o.date === ev.date && o.status !== 'İptal' && (o.salon || '') === (ev.salon || '')).filter(o => {
+    const s2 = toMin(o.start) ?? 0, e2raw = toMin(o.end) ?? 24 * 60, e2 = e2raw <= s2 ? e2raw + 1440 : e2raw;
+    return s1 < e2 && s2 < e1;
+  });
+}
+
+/* ---------- GitHub eşitleme ---------- */
+function b64enc(str) {
+  const bytes = new TextEncoder().encode(str); let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function b64dec(b64) {
+  const bin = atob(String(b64).replace(/\s/g, '')); const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+const ghReady = () => META.gh.owner && META.gh.repo && META.gh.token;
+async function gh(path, opts = {}) {
+  const g = META.gh;
+  const r = await fetch(`https://api.github.com/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}/${path}`, {
+    ...opts, cache: 'no-store',
+    headers: { Authorization: `Bearer ${g.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) }
+  });
+  return r;
+}
+const ghPath = () => (META.gh.path || 'data.json').split('/').map(encodeURIComponent).join('/');
+async function ghError(r) {
+  let msg = ''; try { msg = (await r.json()).message; } catch (_) {}
+  if (r.status === 401) return 'Anahtar (token) geçersiz veya süresi dolmuş';
+  if (r.status === 403) return 'Erişim reddedildi — token\'ın bu depoya "Contents: Read and write" izni olmalı';
+  if (r.status === 404) return 'Depo bulunamadı — kullanıcı adı / depo adını ve token izinlerini kontrol edin';
+  return `GitHub hatası ${r.status}${msg ? ': ' + msg : ''}`;
+}
+async function ghRead() {
+  const r = await gh(`contents/${ghPath()}?t=${Date.now()}`);
+  if (r.status === 404) {
+    const repo = await gh('');
+    if (!repo.ok) throw new Error(await ghError(repo));
+    return { sha: null, data: null };
+  }
+  if (!r.ok) throw new Error(await ghError(r));
+  const j = await r.json();
+  let b64 = j.content;
+  if (!b64 || j.encoding === 'none') {
+    const b = await gh(`git/blobs/${j.sha}`);
+    if (!b.ok) throw new Error(await ghError(b));
+    b64 = (await b.json()).content;
+  }
+  return { sha: j.sha, data: JSON.parse(b64dec(b64)) };
+}
+async function ghWrite(data, sha) {
+  const body = { message: `Davetkar kayıt güncellemesi ${new Date().toLocaleString('tr-TR')}`, content: b64enc(JSON.stringify(data, null, 1)) };
+  if (sha) body.sha = sha;
+  const r = await gh(`contents/${ghPath()}`, { method: 'PUT', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+  if (r.status === 409 || r.status === 422) return { conflict: true };
+  if (!r.ok) throw new Error(await ghError(r));
+  return { conflict: false };
+}
+function mergeState(a, b) {
+  const out = normalizeState(a); const other = normalizeState(b);
+  for (const c of COLLS) {
+    const m = new Map();
+    for (const r of out[c]) m.set(r.id, r);
+    for (const r of other[c]) { const cur = m.get(r.id); if (!cur || (r.updatedAt || 0) > (cur.updatedAt || 0)) m.set(r.id, r); }
+    out[c] = [...m.values()].sort((x, y) => x.id.localeCompare(y.id));
+  }
+  out.settings = (other.settings.updatedAt || 0) > (out.settings.updatedAt || 0) ? other.settings : out.settings;
+  return out;
+}
+let syncing = false, syncTimer = null;
+function scheduleSync(ms = 4000) { if (!ghReady()) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), ms); }
+async function sync(manual = false) {
+  if (!ghReady()) { if (manual) { location.hash = '#/ayarlar'; toast('Önce Ayarlar\'dan GitHub bağlantısını kurun'); } return; }
+  if (syncing) { scheduleSync(3000); return; }
+  syncing = true; updateSyncBadge();
+  const seqAtStart = editSeq;
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const remote = await ghRead();
+      const merged = remote.data ? mergeState(S, remote.data) : normalizeState(S);
+      const mergedJson = JSON.stringify(merged);
+      const changedLocal = mergedJson !== JSON.stringify(mergeState(S, {}));
+      S = merged;
+      await KV.set('state', S);
+      if (!remote.data || mergedJson !== JSON.stringify(mergeState(remote.data, {}))) {
+        const w = await ghWrite(S, remote.sha);
+        if (w.conflict) continue;
+      }
+      META.dirty = editSeq !== seqAtStart; META.lastSync = Date.now(); META.lastError = '';
+      if (META.dirty) scheduleSync(1500);
+      await KV.set('meta', META);
+      if (changedLocal) render();
+      if (manual) toast('Eşitlendi ✓');
+      return;
+    }
+    throw new Error('Çakışma çözülemedi, birazdan tekrar deneyin');
+  } catch (e) {
+    META.lastError = navigator.onLine ? (e.message || String(e)) : 'İnternet yok — kayıtlar cihazda, bağlantı gelince gönderilecek';
+    await KV.set('meta', META);
+    if (manual) toast(META.lastError, 4500);
+  } finally { syncing = false; updateSyncBadge(); }
+}
+function updateSyncBadge() {
+  const b = $('#syncBtn'), t = $('#syncText'); if (!b) return;
+  b.className = 'sync';
+  if (!ghReady()) { t.textContent = 'Eşitleme kapalı'; b.title = 'GitHub bağlantısı kurulmadı'; return; }
+  if (syncing) { b.classList.add('busy'); t.textContent = 'Eşitleniyor…'; return; }
+  if (META.lastError) { b.classList.add('err'); t.textContent = 'Eşitleme hatası'; b.title = META.lastError; return; }
+  if (META.dirty) { b.classList.add('pending'); t.textContent = 'Gönderilmeyi bekliyor'; return; }
+  b.classList.add('ok');
+  t.textContent = META.lastSync ? 'Eşitlendi ' + new Date(META.lastSync).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : 'Eşitlendi';
+  b.title = 'Şimdi eşitlemek için dokunun';
+}
+
+/* ---------- görünümler ---------- */
+const VIEWS = {};
+function render() {
+  const h = location.hash.replace(/^#\/?/, '');
+  const [name, id] = h.split('/');
+  const v = VIEWS[name || 'pano'] ? (name || 'pano') : 'pano';
+  document.querySelectorAll('#nav a').forEach(a => {
+    const r = a.dataset.r; a.classList.toggle('on', r === v || (v === 'etkinlik' && r === 'rezervasyonlar') || (v === 'musteri' && r === 'musteriler'));
+  });
+  $('#view').innerHTML = VIEWS[v](id ? decodeURIComponent(id) : undefined);
+  window.scrollTo(0, 0);
+}
+
+function evRow(e, opts = {}) {
+  const d = parseYmd(e.date); const bal = eventBalance(e); const c = custOf(e);
+  return `<a class="row" href="#/etkinlik/${e.id}">
+    <div class="date-chip"><b>${d.getDate()}</b><small>${d.toLocaleDateString('tr-TR', { month: 'short' })}</small></div>
+    <div class="grow"><div class="t">${esc(c.name)} · ${esc(e.type)}</div>
+      <div class="m">${esc(fmtDate(e.date, { weekday: 'long' }))}${e.start ? ' · ' + esc(e.start) + (e.end ? '–' + esc(e.end) : '') : ''}${e.guests ? ' · ' + esc(e.guests) + ' kişi' : ''}${opts.tasks && (e.tasks || []).length ? ' · görev %' + taskProgress(e) : ''}</div></div>
+    <div class="r"><span class="badge b-${esc(e.status)}">${esc(e.status)}</span>
+      <div class="m ${bal > 0 ? 'neg' : ''}">${bal > 0 ? 'Kalan ' + money(bal) : (e.status === 'İptal' ? '' : 'Ödendi')}</div></div></a>`;
+}
+
+VIEWS.pano = () => {
+  const t = today(), mon = t.slice(0, 7);
+  const evs = live('events');
+  const monthEv = evs.filter(e => e.date.startsWith(mon) && e.status !== 'İptal');
+  const inc = live('payments').filter(p => p.date.startsWith(mon)).reduce((a, p) => a + signed(p), 0);
+  const exp = live('expenses').filter(x => x.date.startsWith(mon)).reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const recv = evs.filter(e => e.status !== 'İptal').reduce((a, e) => a + Math.max(0, eventBalance(e)), 0);
+  const upcoming = evs.filter(e => e.date >= t && e.date <= addDays(t, 30) && e.status !== 'İptal').sort(sortEv);
+  const opsiyon = evs.filter(e => e.status === 'Opsiyon' && e.date >= t).sort(sortEv);
+  const overdue = evs.filter(e => e.date < t && e.status === 'Kesin').sort(sortEv);
+  const tasks = [];
+  for (const e of evs.filter(e => e.date >= t && e.date <= addDays(t, 7) && e.status !== 'İptal').sort(sortEv))
+    for (const k of (e.tasks || [])) if (!k.done) tasks.push({ e, k });
+  const hello = new Date().getHours() < 12 ? 'Günaydın' : new Date().getHours() < 18 ? 'İyi günler' : 'İyi akşamlar';
+  return `<div class="head"><div><h1>${hello}</h1><p class="sub">${esc(fmtDate(t, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))}</p></div></div>
+  <div class="grid g4" style="margin-bottom:16px">
+    <div class="card stat"><div class="k">Bu ay etkinlik</div><div class="v">${monthEv.length}</div></div>
+    <div class="card stat"><div class="k">Bu ay tahsilat</div><div class="v gold">${money(inc)}</div></div>
+    <div class="card stat"><div class="k">Bu ay gider</div><div class="v">${money(exp)}</div></div>
+    <div class="card stat"><div class="k">Bekleyen alacak</div><div class="v ${recv > 0 ? 'neg' : ''}">${money(recv)}</div></div>
+  </div>
+  <div class="grid g2">
+    <div class="card"><h2>Yaklaşan etkinlikler <span class="m">(30 gün)</span></h2><div class="list">${upcoming.map(e => evRow(e, { tasks: true })).join('') || '<div class="empty">Önümüzdeki 30 günde etkinlik yok.</div>'}</div></div>
+    <div class="grid" style="align-content:start">
+      <div class="card"><h2>Bu haftanın yapılacakları</h2><div class="list">${tasks.slice(0, 12).map(({ e, k }) => `
+        <label class="check"><input type="checkbox" data-act="toggleTask" data-ev="${e.id}" data-task="${k.id}"><span class="grow"><b>${esc(k.title)}</b><br><small class="m">${esc(evTitle(e))} · ${esc(fmtDate(e.date, { day: 'numeric', month: 'short' }))}</small></span></label>`).join('') || '<div class="empty">Bu hafta bekleyen görev yok.</div>'}
+        ${tasks.length > 12 ? `<div class="m" style="padding-top:8px">+${tasks.length - 12} görev daha</div>` : ''}</div></div>
+      ${opsiyon.length ? `<div class="card"><h2>Opsiyonlar — kesinleştirilecek</h2><div class="list">${opsiyon.map(e => evRow(e)).join('')}</div></div>` : ''}
+      ${overdue.length ? `<div class="card"><h2>Geçmiş ama kapatılmamış</h2><p class="m" style="margin-top:-6px">Kalan ödemeyi alıp “Tamamlandı” yapın.</p><div class="list">${overdue.map(e => evRow(e)).join('')}</div></div>` : ''}
+    </div>
+  </div>`;
+};
+
+VIEWS.takvim = () => {
+  const y = UI.calY, m = UI.calM, t = today();
+  const first = new Date(y, m, 1); const startOff = (first.getDay() + 6) % 7;
+  const start = new Date(y, m, 1 - startOff);
+  const evs = live('events');
+  const byDate = {}; for (const e of evs) (byDate[e.date] = byDate[e.date] || []).push(e);
+  let cells = '';
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(start); d.setDate(start.getDate() + i); const k = ymd(d);
+    if (i >= 35 && d.getMonth() !== m) break;
+    const list = (byDate[k] || []).sort(sortEv);
+    cells += `<div class="day ${d.getMonth() !== m ? 'out' : ''} ${k === t ? 'today' : ''} ${k === UI.calSel ? 'sel' : ''}" data-act="calDay" data-d="${k}">
+      <span class="n">${d.getDate()}</span>
+      ${list.slice(0, 3).map(e => `<span class="ev ${esc(e.status)}">${esc(e.start || '')} ${esc(custOf(e).name)}</span>`).join('')}${list.length > 3 ? `<span class="m">+${list.length - 3}</span>` : ''}
+      <span class="dots">${list.map(e => `<i class="${esc(e.status)}"></i>`).join('')}</span></div>`;
+  }
+  const sel = (byDate[UI.calSel] || []).sort(sortEv);
+  return `<div class="head"><div><h1>Takvim</h1><p class="sub">Bir güne dokunun, o günün rezervasyonlarını görün.</p></div></div>
+  <div class="card"><div class="cal-head">
+    <button class="btn sm" data-act="calMove" data-n="-1" aria-label="Önceki ay">‹</button>
+    <h2>${esc(monthName(y, m))}</h2>
+    <button class="btn sm" data-act="calToday">Bugün</button>
+    <button class="btn sm" data-act="calMove" data-n="1" aria-label="Sonraki ay">›</button></div>
+    <div class="cal">${['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz'].map(w => `<div class="wd">${w}</div>`).join('')}${cells}</div></div>
+  <div class="card" style="margin-top:16px"><div class="head" style="margin-bottom:6px"><h2 style="margin:0">${esc(fmtDate(UI.calSel))}</h2>
+    <button class="btn gold sm" data-act="newEvent" data-date="${UI.calSel}">+ Bu güne rezervasyon</button></div>
+    <div class="list">${sel.map(e => evRow(e, { tasks: true })).join('') || '<div class="empty">Bu gün boş.</div>'}</div></div>`;
+};
+
+VIEWS.rezervasyonlar = () => {
+  const t = today(); const q = norm(UI.q);
+  let evs = live('events');
+  if (UI.resFilter === 'yaklasan') evs = evs.filter(e => e.date >= t);
+  if (UI.resFilter === 'gecmis') evs = evs.filter(e => e.date < t);
+  if (UI.resFilter === 'borclu') evs = evs.filter(e => eventBalance(e) > 0);
+  if (UI.resStatus) evs = evs.filter(e => e.status === UI.resStatus);
+  if (q) evs = evs.filter(e => { const c = custOf(e); return norm(c.name + ' ' + c.phone + ' ' + e.type + ' ' + e.notes + ' ' + e.date).includes(q); });
+  evs.sort(sortEv); if (UI.resFilter === 'gecmis') evs.reverse();
+  return `<div class="head"><div><h1>Rezervasyonlar</h1><p class="sub">${evs.length} kayıt</p></div><button class="btn gold" data-act="newEvent">+ Yeni rezervasyon</button></div>
+  <div class="tabs">${[['yaklasan', 'Yaklaşan'], ['gecmis', 'Geçmiş'], ['borclu', 'Bakiyesi olan'], ['tumu', 'Tümü']].map(([k, l]) => `<button class="${UI.resFilter === k ? 'on' : ''}" data-act="resFilter" data-k="${k}">${l}</button>`).join('')}</div>
+  <div class="toolbar"><input type="search" placeholder="Ara: isim, telefon, tür…" value="${esc(UI.q)}" data-input="resQ">
+    <select data-input="resStatus"><option value="">Tüm durumlar</option>${STATUSES.map(s => `<option ${UI.resStatus === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+  <div class="card"><div class="list" id="resList">${evs.map(e => evRow(e, { tasks: true })).join('') || '<div class="empty">Kayıt bulunamadı.</div>'}</div></div>`;
+};
+
+VIEWS.etkinlik = id => {
+  const e = byId('events', id);
+  if (!e) return `<div class="card empty">Rezervasyon bulunamadı. <a href="#/rezervasyonlar">Listeye dön</a></div>`;
+  const c = custOf(e), total = eventTotal(e), paid = eventPaid(e.id), bal = eventBalance(e);
+  const pays = eventPayments(e.id);
+  const exps = live('expenses').filter(x => x.eventId === e.id);
+  const expSum = exps.reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const conf = e.status !== 'İptal' ? conflicts(e) : [];
+  const pct = total > 0 ? Math.min(100, Math.round(100 * paid / total)) : 0;
+  return `<div class="head"><div><p class="m no-print"><a href="#/rezervasyonlar">‹ Rezervasyonlar</a></p><h1>${esc(c.name)} · ${esc(e.type)}</h1>
+    <p class="sub">${esc(fmtDate(e.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))}${e.start ? ' · ' + esc(e.start) + (e.end ? '–' + esc(e.end) : '') : ''} <span class="badge b-${esc(e.status)}">${esc(e.status)}</span></p></div>
+    <div class="btns no-print"><button class="btn" data-act="editEvent" data-id="${e.id}">Düzenle</button><button class="btn" data-act="print">Yazdır</button></div></div>
+  ${conf.length ? `<div class="warnbox">⚠︎ Aynı salonda saat çakışması: ${conf.map(o => `<a href="#/etkinlik/${o.id}">${esc(evTitle(o))} ${esc(o.start || '')}</a>`).join(', ')}</div>` : ''}
+  <div class="grid g2">
+    <div class="grid" style="align-content:start">
+      <div class="card"><h2>Ödeme durumu</h2>
+        <div class="money"><div><small>Toplam</small><b>${money(total)}</b></div><div><small>Ödenen</small><b class="pos">${money(paid)}</b></div><div><small>Kalan</small><b class="${bal > 0 ? 'neg' : ''}">${money(bal)}</b></div></div>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+        <h3 style="margin-top:16px">Tahsilatlar</h3>
+        <table><tbody>${pays.map(p => `<tr><td>${esc(fmtDate(p.date, { day: 'numeric', month: 'short', year: '2-digit' }))}</td><td>${esc(p.kind)}<br><small class="m">${esc(p.method)}${p.note ? ' · ' + esc(p.note) : ''}</small></td><td class="num ${p.kind === 'İade' ? 'neg' : ''}">${p.kind === 'İade' ? '−' : ''}${money(p.amount)}</td><td class="num no-print"><button class="btn sm" data-act="editPayment" data-id="${p.id}">Düzenle</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">Henüz ödeme yok.</td></tr>'}</tbody></table>
+        <div class="btns no-print" style="margin-top:12px"><button class="btn gold" data-act="newPayment" data-ev="${e.id}">+ Ödeme al</button><button class="btn" data-act="newExpense" data-ev="${e.id}">+ Bu etkinliğe gider</button></div>
+        ${exps.length ? `<h3 style="margin-top:16px">Etkinlik giderleri</h3><table><tbody>${exps.map(x => `<tr><td>${esc(x.category)}${x.note ? ' · <small class="m">' + esc(x.note) + '</small>' : ''}</td><td class="num">${money(x.amount)}</td><td class="num no-print"><button class="btn sm" data-act="editExpense" data-id="${x.id}">Düzenle</button></td></tr>`).join('')}</tbody></table>
+          <p class="m">Etkinlik kârı (tahsilat − gider): <b>${money(paid - expSum)}</b></p>` : ''}
+      </div>
+      <div class="card"><h2>Detaylar</h2><dl class="kv">
+        <dt>Müşteri</dt><dd><a href="#/musteri/${e.customerId}">${esc(c.name)}</a></dd>
+        <dt>Telefon</dt><dd>${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : '—'}</dd>
+        <dt>Salon</dt><dd>${esc(e.salon || '—')}</dd>
+        <dt>Kişi sayısı</dt><dd>${esc(e.guests || '—')}</dd>
+        <dt>Paket / salon ücreti</dt><dd>${money(e.basePrice)}</dd>
+        ${(e.services || []).map(s => `<dt>${esc(s.name)}</dt><dd>${money(s.price)}</dd>`).join('')}
+        ${Number(e.discount) ? `<dt>İndirim</dt><dd class="neg">−${money(e.discount)}</dd>` : ''}
+        ${e.notes ? `<dt>Notlar</dt><dd style="white-space:pre-wrap;font-weight:400">${esc(e.notes)}</dd>` : ''}
+      </dl></div>
+    </div>
+    <div class="grid" style="align-content:start">
+      <div class="card"><h2>İş akışı <span class="m">%${taskProgress(e)}</span></h2>
+        <div class="bar" style="margin:-4px 0 10px"><i style="width:${taskProgress(e)}%"></i></div>
+        <div class="list">${(e.tasks || []).map(k => `<label class="check ${k.done ? 'done' : ''}"><input type="checkbox" ${k.done ? 'checked' : ''} data-act="toggleTask" data-ev="${e.id}" data-task="${k.id}"><span class="grow">${esc(k.title)}</span><button class="btn sm no-print" data-act="delTask" data-ev="${e.id}" data-task="${k.id}" aria-label="Görevi sil">×</button></label>`).join('') || '<div class="empty">Görev yok.</div>'}</div>
+        <form class="toolbar no-print" style="margin:12px 0 0" data-form="addTask" data-ev="${e.id}"><input name="title" placeholder="Yeni görev ekle…" required><button class="btn">Ekle</button></form>
+      </div>
+      <div class="card no-print"><h2>WhatsApp</h2>${c.phone ? `<div class="btns">
+        <a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'bilgi')}">Rezervasyon bilgisi</a>
+        <a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'hatirlat')}">Etkinlik hatırlatma</a>
+        ${bal > 0 ? `<a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'odeme')}">Ödeme hatırlatma</a>` : ''}</div>` : '<p class="m">Müşterinin telefonu yok.</p>'}</div>
+      <div class="card no-print"><h2>Durum</h2><div class="btns">${STATUSES.map(s => `<button class="btn sm ${e.status === s ? 'pri' : ''}" data-act="setStatus" data-id="${e.id}" data-s="${s}">${s}</button>`).join('')}</div>
+        <p style="margin:14px 0 0"><button class="btn sm danger" data-act="delEvent" data-id="${e.id}">Rezervasyonu sil</button></p></div>
+    </div>
+  </div>`;
+};
+function waLink(e, kind) {
+  const c = custOf(e), st = S.settings, bal = eventBalance(e);
+  const when = `${fmtDate(e.date, { day: 'numeric', month: 'long', year: 'numeric', weekday: 'long' })}${e.start ? ' saat ' + e.start : ''}`;
+  let msg;
+  if (kind === 'bilgi') msg = `Merhaba ${c.name}, ${st.bizName} olarak ${e.type} rezervasyonunuzu onaylıyoruz.\n📅 ${when}\n👥 ${e.guests || '-'} kişi\n💰 Toplam: ${money(eventTotal(e))}\n✅ Ödenen: ${money(eventPaid(e.id))}\n⏳ Kalan: ${money(bal)}\n📍 ${st.bizAddress}\nBizi tercih ettiğiniz için teşekkür ederiz ✨`;
+  else if (kind === 'hatirlat') msg = `Merhaba ${c.name}, ${when} tarihindeki ${e.type} etkinliğinizi hatırlatmak isteriz. Sizi ağırlamak için sabırsızlanıyoruz ✨\n📍 ${st.bizAddress}\n${st.bizName}`;
+  else msg = `Merhaba ${c.name}, ${when} tarihli ${e.type} etkinliğiniz için kalan ödemeniz ${money(bal)}'dir. Bilginize sunarız.\n${st.bizName}`;
+  return `https://wa.me/${waPhone(c.phone)}?text=${encodeURIComponent(msg)}`;
+}
+
+VIEWS.musteriler = () => {
+  const q = norm(UI.q);
+  let cs = live('customers').sort((a, b) => a.name.localeCompare(b.name, 'tr'));
+  if (q) cs = cs.filter(c => norm(c.name + ' ' + c.phone + ' ' + (c.notes || '')).includes(q));
+  return `<div class="head"><div><h1>Müşteriler</h1><p class="sub">${cs.length} kişi</p></div><button class="btn" data-act="newCustomer">+ Müşteri</button></div>
+  <div class="toolbar"><input type="search" placeholder="İsim veya telefon ara…" value="${esc(UI.q)}" data-input="custQ"></div>
+  <div class="card"><div class="list">${cs.map(c => {
+    const evs = live('events').filter(e => e.customerId === c.id); const bal = evs.reduce((a, e) => a + Math.max(0, eventBalance(e)), 0);
+    return `<a class="row" href="#/musteri/${c.id}"><div class="grow"><div class="t">${esc(c.name)}</div><div class="m">${esc(c.phone || 'telefon yok')} · ${evs.length} etkinlik</div></div><div class="r ${bal > 0 ? 'neg' : 'm'}">${bal > 0 ? money(bal) : ''}</div></a>`;
+  }).join('') || '<div class="empty">Müşteri yok.</div>'}</div></div>`;
+};
+VIEWS.musteri = id => {
+  const c = byId('customers', id); if (!c) return `<div class="card empty">Müşteri bulunamadı.</div>`;
+  const evs = live('events').filter(e => e.customerId === c.id).sort(sortEv).reverse();
+  const paid = evs.reduce((a, e) => a + eventPaid(e.id), 0);
+  return `<div class="head"><div><p class="m"><a href="#/musteriler">‹ Müşteriler</a></p><h1>${esc(c.name)}</h1><p class="sub">${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : 'telefon yok'} · toplam ödeme ${money(paid)}</p></div>
+  <div class="btns">${c.phone ? `<a class="btn wa" target="_blank" rel="noopener" href="https://wa.me/${waPhone(c.phone)}">WhatsApp</a>` : ''}<button class="btn" data-act="editCustomer" data-id="${c.id}">Düzenle</button><button class="btn gold" data-act="newEvent" data-cust="${c.id}">+ Rezervasyon</button></div></div>
+  ${c.notes ? `<div class="card" style="margin-bottom:16px;white-space:pre-wrap">${esc(c.notes)}</div>` : ''}
+  <div class="card"><h2>Etkinlikleri</h2><div class="list">${evs.map(e => evRow(e)).join('') || '<div class="empty">Etkinlik yok.</div>'}</div></div>`;
+};
+
+VIEWS.kasa = () => {
+  const mon = UI.kasaMonth;
+  const pays = live('payments').filter(p => p.date.startsWith(mon)).sort((a, b) => b.date.localeCompare(a.date));
+  const exps = live('expenses').filter(x => x.date.startsWith(mon)).sort((a, b) => b.date.localeCompare(a.date));
+  const inc = pays.reduce((a, p) => a + signed(p), 0), exp = exps.reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const byMethod = {}; for (const p of pays) byMethod[p.method] = (byMethod[p.method] || 0) + signed(p);
+  const byCat = {}; for (const x of exps) byCat[x.category] = (byCat[x.category] || 0) + (Number(x.amount) || 0);
+  const [yy, mm] = mon.split('-').map(Number);
+  const yearRows = []; for (let i = 1; i <= 12; i++) {
+    const k = `${yy}-${pad(i)}`;
+    const a = live('payments').filter(p => p.date.startsWith(k)).reduce((s, p) => s + signed(p), 0);
+    const b = live('expenses').filter(x => x.date.startsWith(k)).reduce((s, x) => s + (Number(x.amount) || 0), 0);
+    const n = live('events').filter(e => e.date.startsWith(k) && e.status !== 'İptal').length;
+    yearRows.push({ k, a, b, n });
+  }
+  const tab = UI.kasaTab;
+  const evName = id => { const e = byId('events', id); return e ? evTitle(e) : '—'; };
+  let body;
+  if (tab === 'tahsilat') body = `<table><thead><tr><th>Tarih</th><th>Etkinlik</th><th class="hide-sm">Tür / yöntem</th><th class="num">Tutar</th></tr></thead><tbody>${pays.map(p => `<tr data-act="editPayment" data-id="${p.id}" style="cursor:pointer"><td>${esc(fmtDate(p.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(evName(p.eventId))}</td><td class="hide-sm">${esc(p.kind)} · ${esc(p.method)}</td><td class="num ${p.kind === 'İade' ? 'neg' : ''}">${p.kind === 'İade' ? '−' : ''}${money(p.amount)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Bu ay tahsilat yok.</td></tr>'}</tbody></table>`;
+  else if (tab === 'gider') body = `<table><thead><tr><th>Tarih</th><th>Kategori</th><th class="hide-sm">Açıklama</th><th class="num">Tutar</th></tr></thead><tbody>${exps.map(x => `<tr data-act="editExpense" data-id="${x.id}" style="cursor:pointer"><td>${esc(fmtDate(x.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(x.category)}</td><td class="hide-sm">${esc(x.note || '')}${x.eventId ? ' · ' + esc(evName(x.eventId)) : ''}</td><td class="num">${money(x.amount)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Bu ay gider yok.</td></tr>'}</tbody></table>`;
+  else if (tab === 'yil') body = `<table><thead><tr><th>${yy}</th><th class="num">Etkinlik</th><th class="num">Tahsilat</th><th class="num">Gider</th><th class="num">Net</th></tr></thead><tbody>${yearRows.map(r => `<tr><td style="text-transform:capitalize">${new Date(yy, Number(r.k.slice(5)) - 1, 1).toLocaleDateString('tr-TR', { month: 'long' })}</td><td class="num">${r.n}</td><td class="num">${money(r.a)}</td><td class="num">${money(r.b)}</td><td class="num ${r.a - r.b < 0 ? 'neg' : ''}">${money(r.a - r.b)}</td></tr>`).join('')}
+    <tr><th>Toplam</th><th class="num">${yearRows.reduce((s, r) => s + r.n, 0)}</th><th class="num">${money(yearRows.reduce((s, r) => s + r.a, 0))}</th><th class="num">${money(yearRows.reduce((s, r) => s + r.b, 0))}</th><th class="num">${money(yearRows.reduce((s, r) => s + r.a - r.b, 0))}</th></tr></tbody></table>`;
+  else body = `<div class="grid g2"><div><h3>Tahsilat yöntemleri</h3><table><tbody>${Object.entries(byMethod).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${money(v)}</td></tr>`).join('') || '<tr><td class="empty">—</td></tr>'}</tbody></table></div>
+    <div><h3>Gider kategorileri</h3><table><tbody>${Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${money(v)}</td></tr>`).join('') || '<tr><td class="empty">—</td></tr>'}</tbody></table></div></div>`;
+  return `<div class="head"><div><h1>Kasa</h1><p class="sub">Tahsilat, gider ve aylık rapor</p></div>
+    <div class="btns"><button class="btn" data-act="newExpense">+ Gider</button><button class="btn gold" data-act="newPayment">+ Tahsilat</button></div></div>
+  <div class="toolbar"><input type="month" value="${mon}" data-input="kasaMonth" style="max-width:220px"><button class="btn" data-act="csv">Excel'e aktar (CSV)</button></div>
+  <div class="grid g4" style="margin-bottom:16px;grid-template-columns:repeat(3,minmax(0,1fr))">
+    <div class="card stat"><div class="k">Tahsilat</div><div class="v gold">${money(inc)}</div></div>
+    <div class="card stat"><div class="k">Gider</div><div class="v">${money(exp)}</div></div>
+    <div class="card stat"><div class="k">Net</div><div class="v ${inc - exp < 0 ? 'neg' : 'pos'}">${money(inc - exp)}</div></div></div>
+  <div class="tabs">${[['ozet', 'Özet'], ['tahsilat', 'Tahsilatlar'], ['gider', 'Giderler'], ['yil', 'Yıllık']].map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="kasaTab" data-k="${k}">${l}</button>`).join('')}</div>
+  <div class="card">${body}</div>`;
+};
+
+VIEWS.ayarlar = () => {
+  const st = S.settings, g = META.gh;
+  const tpl = Object.entries(st.taskTemplates || {});
+  return `<div class="head"><div><h1>Ayarlar</h1><p class="sub">Sürüm ${APP_VERSION}</p></div></div>
+  <div class="grid g2">
+    <div class="grid" style="align-content:start">
+      <form class="card" data-form="gh"><h2>GitHub bulut eşitleme</h2>
+        <div class="infobox" style="margin-bottom:14px">Kayıtlar gizli bir GitHub deposunda <b>data.json</b> olarak saklanır; telefon ve bilgisayar aynı veriyi görür, GitHub her değişikliğin geçmişini tutar.
+          <ol><li>github.com'da <b>Private</b> (gizli) yeni bir depo açın, ör. <code>davetkar-veri</code>.</li>
+          <li>Settings → Developer settings → <b>Fine-grained tokens</b> → Generate. Repository access: yalnız bu depo. Permissions → <b>Contents: Read and write</b>.</li>
+          <li>Aşağıya kullanıcı adınızı, depo adını ve token'ı girin. Her cihazda bir kez yapılır.</li></ol></div>
+        <div class="fr"><div class="f"><label>GitHub kullanıcı adı</label><input name="owner" value="${esc(g.owner)}" autocapitalize="off" autocomplete="off"></div>
+        <div class="f"><label>Depo adı</label><input name="repo" value="${esc(g.repo)}" placeholder="davetkar-veri" autocapitalize="off" autocomplete="off"></div></div>
+        <div class="f"><label>Token</label><input name="token" type="password" value="${esc(g.token)}" placeholder="github_pat_…" autocomplete="off"></div>
+        <div class="f"><label>Dosya yolu</label><input name="path" value="${esc(g.path || 'data.json')}" autocapitalize="off"></div>
+        ${META.lastError ? `<div class="warnbox">${esc(META.lastError)}</div>` : ''}
+        <p class="m">${META.lastSync ? 'Son eşitleme: ' + new Date(META.lastSync).toLocaleString('tr-TR') : 'Henüz eşitlenmedi.'} Token yalnız bu cihazda saklanır, depoya yazılmaz.</p>
+        <div class="btns"><button class="btn pri">Kaydet ve eşitle</button>${ghReady() ? '<button type="button" class="btn danger" data-act="ghOff">Bağlantıyı kaldır</button>' : ''}</div></form>
+      <div class="card"><h2>Yedek</h2><p class="m" style="margin-top:-4px">Cihaz son 14 günün günlük yedeğini otomatik tutar. Ayda bir dosya yedeği almanız önerilir.</p>
+        <div class="btns"><button class="btn" data-act="exportJson">Yedek dosyası indir</button><label class="btn" style="margin:0;color:var(--ink)">Yedekten geri yükle<input type="file" accept=".json,application/json" data-input="importJson" hidden></label><button class="btn" data-act="showBackups">Günlük yedekler</button></div></div>
+    </div>
+    <div class="grid" style="align-content:start">
+      <form class="card" data-form="biz"><h2>İşletme</h2>
+        <div class="f"><label>İşletme adı</label><input name="bizName" value="${esc(st.bizName)}"></div>
+        <div class="fr"><div class="f"><label>Telefon</label><input name="bizPhone" value="${esc(st.bizPhone)}"></div><div class="f"><label>Adres</label><input name="bizAddress" value="${esc(st.bizAddress)}"></div></div>
+        <div class="f"><label>Etkinlik türleri (her satıra bir)</label><textarea name="eventTypes">${esc(st.eventTypes.join('\n'))}</textarea></div>
+        <div class="f"><label>Salonlar (her satıra bir)</label><textarea name="salons" style="min-height:50px">${esc(st.salons.join('\n'))}</textarea></div>
+        <div class="f"><label>Ek hizmetler — “Ad = fiyat” (her satıra bir)</label><textarea name="services">${esc(st.services.map(s => `${s.name} = ${s.price || 0}`).join('\n'))}</textarea></div>
+        <div class="f"><label>Gider kategorileri (her satıra bir)</label><textarea name="expenseCats">${esc(st.expenseCats.join('\n'))}</textarea></div>
+        <h3 style="margin-top:6px">İş akışı şablonları</h3><p class="m" style="margin-top:-4px">Yeni rezervasyonda türüne göre görev listesi otomatik oluşur; türün şablonu yoksa “Genel” kullanılır.</p>
+        ${tpl.map(([k, v]) => `<div class="f"><label>${esc(k)}</label><textarea name="tpl:${esc(k)}">${esc(v.join('\n'))}</textarea></div>`).join('')}
+        <div class="f"><label>Yeni şablon ekle — tür adı</label><input name="newTplName" placeholder="ör. Nişan"></div>
+        <button class="btn pri">Kaydet</button></form>
+    </div>
+  </div>`;
+};
+
+/* ---------- formlar (modal) ---------- */
+function openModal(html) { $('#modalBody').innerHTML = html; const d = $('#modal'); if (!d.open) d.showModal(); const f = d.querySelector('input:not([type=hidden]):not([type=checkbox]),select'); if (f && matchMedia('(min-width:761px)').matches) f.focus(); }
+function closeModal() { const d = $('#modal'); if (d.open) d.close(); }
+const mhead = t => `<div class="mhead"><h2>${t}</h2><button type="button" class="x" data-act="close" aria-label="Kapat">×</button></div>`;
+const opts = (list, sel) => list.map(o => `<option ${o === sel ? 'selected' : ''}>${esc(o)}</option>`).join('');
+
+function eventForm(e) {
+  const st = S.settings, isNew = !e.id;
+  const c = e.customerId ? byId('customers', e.customerId) : null;
+  const chosen = new Map((e.services || []).map(s => [s.name, s]));
+  const catalog = [...st.services]; for (const s of e.services || []) if (!catalog.find(x => x.name === s.name)) catalog.push(s);
+  openModal(`<form data-form="event" data-id="${e.id || ''}">${mhead(isNew ? 'Yeni rezervasyon' : 'Rezervasyonu düzenle')}
+    <datalist id="custList">${live('customers').map(x => `<option value="${esc(x.name)}">${esc(x.phone || '')}</option>`).join('')}</datalist>
+    <div class="fr"><div class="f"><label>Müşteri adı *</label><input name="cname" list="custList" required value="${esc(c ? c.name : '')}" data-input="custPick" autocomplete="off"></div>
+    <div class="f"><label>Telefon</label><input name="cphone" type="tel" inputmode="tel" value="${esc(c ? c.phone : '')}" placeholder="05xx xxx xx xx"></div></div>
+    <div class="fr"><div class="f"><label>Etkinlik türü</label><select name="type">${opts(st.eventTypes, e.type || st.eventTypes[0])}</select></div>
+    <div class="f"><label>Durum</label><select name="status">${opts(STATUSES, e.status || 'Kesin')}</select></div></div>
+    <div class="fr3"><div class="f"><label>Tarih *</label><input name="date" type="date" required value="${esc(e.date || today())}"></div>
+    <div class="f"><label>Başlangıç</label><input name="start" type="time" value="${esc(e.start || '')}"></div>
+    <div class="f"><label>Bitiş</label><input name="end" type="time" value="${esc(e.end || '')}"></div></div>
+    <div class="fr3"><div class="f"><label>Kişi sayısı</label><input name="guests" type="number" min="0" inputmode="numeric" value="${esc(e.guests || '')}"></div>
+    <div class="f"><label>Salon</label><select name="salon">${opts(st.salons, e.salon || st.salons[0])}</select></div>
+    <div class="f"><label>Paket / salon ücreti ₺</label><input name="basePrice" inputmode="decimal" value="${esc(moneyInput(e.basePrice))}" placeholder="0"></div></div>
+    <label>Ek hizmetler</label><div class="f">${catalog.map((s, i) => { const on = chosen.has(s.name); return `<div class="svc"><input type="checkbox" name="svc${i}" ${on ? 'checked' : ''} aria-label="${esc(s.name)}"><span>${esc(s.name)}</span><input name="svcp${i}" inputmode="decimal" placeholder="₺" value="${esc(moneyInput(on ? chosen.get(s.name).price : s.price))}" data-name="${esc(s.name)}"></div>`; }).join('')}</div>
+    <div class="fr"><div class="f"><label>İndirim ₺</label><input name="discount" inputmode="decimal" value="${esc(moneyInput(e.discount))}" placeholder="0"></div>
+    ${isNew ? `<div class="f"><label>Kapora (şimdi alınan) ₺</label><input name="deposit" inputmode="decimal" placeholder="0"></div>` : '<div></div>'}</div>
+    ${isNew ? `<div class="f"><label>Kapora ödeme yöntemi</label><select name="depMethod">${opts(METHODS, 'Nakit')}</select></div>` : ''}
+    <div class="f"><label>Notlar</label><textarea name="notes" placeholder="Menü, tema, renkler, özel istekler…">${esc(e.notes || '')}</textarea></div>
+    <div id="conflictBox"></div>
+    <div class="mfoot"><button type="button" class="btn" data-act="close">Vazgeç</button><button class="btn pri">Kaydet</button></div></form>`);
+}
+function paymentForm(p) {
+  const evs = live('events').filter(e => e.status !== 'İptal' || e.id === p.eventId).sort(sortEv).reverse();
+  const ev = p.eventId ? byId('events', p.eventId) : null;
+  openModal(`<form data-form="payment" data-id="${p.id || ''}">${mhead(p.id ? 'Ödemeyi düzenle' : 'Ödeme al')}
+    <div class="f"><label>Etkinlik *</label><select name="eventId" required><option value="">Seçin…</option>${evs.map(e => `<option value="${e.id}" ${e.id === p.eventId ? 'selected' : ''}>${esc(fmtDate(e.date, { day: '2-digit', month: '2-digit', year: 'numeric' }))} · ${esc(evTitle(e))}${eventBalance(e) > 0 ? ' · kalan ' + money(eventBalance(e)) : ''}</option>`).join('')}</select></div>
+    <div class="fr"><div class="f"><label>Tutar ₺ *</label><input name="amount" inputmode="decimal" required value="${esc(moneyInput(p.amount ?? (ev ? Math.max(0, eventBalance(ev)) : '')))}"></div>
+    <div class="f"><label>Tarih</label><input name="date" type="date" value="${esc(p.date || today())}"></div></div>
+    <div class="fr"><div class="f"><label>Ödeme türü</label><select name="kind">${opts(KINDS, p.kind || (ev && eventPaid(ev.id) === 0 ? 'Kapora' : 'Ara ödeme'))}</select></div>
+    <div class="f"><label>Yöntem</label><select name="method">${opts(METHODS, p.method || 'Nakit')}</select></div></div>
+    <div class="f"><label>Not</label><input name="note" value="${esc(p.note || '')}"></div>
+    <div class="mfoot">${p.id ? '<button type="button" class="btn danger" data-act="delPayment" data-id="' + p.id + '" style="margin-right:auto">Sil</button>' : ''}<button type="button" class="btn" data-act="close">Vazgeç</button><button class="btn pri">Kaydet</button></div></form>`);
+}
+function expenseForm(x) {
+  const evs = live('events').sort(sortEv).reverse().slice(0, 200);
+  openModal(`<form data-form="expense" data-id="${x.id || ''}">${mhead(x.id ? 'Gideri düzenle' : 'Gider ekle')}
+    <div class="fr"><div class="f"><label>Tutar ₺ *</label><input name="amount" inputmode="decimal" required value="${esc(moneyInput(x.amount))}"></div>
+    <div class="f"><label>Tarih</label><input name="date" type="date" value="${esc(x.date || today())}"></div></div>
+    <div class="f"><label>Kategori</label><select name="category">${opts(S.settings.expenseCats, x.category || S.settings.expenseCats[0])}</select></div>
+    <div class="f"><label>Açıklama</label><input name="note" value="${esc(x.note || '')}"></div>
+    <div class="f"><label>İlgili etkinlik (isteğe bağlı)</label><select name="eventId"><option value="">—</option>${evs.map(e => `<option value="${e.id}" ${e.id === x.eventId ? 'selected' : ''}>${esc(fmtDate(e.date, { day: '2-digit', month: '2-digit', year: 'numeric' }))} · ${esc(evTitle(e))}</option>`).join('')}</select></div>
+    <div class="mfoot">${x.id ? '<button type="button" class="btn danger" data-act="delExpense" data-id="' + x.id + '" style="margin-right:auto">Sil</button>' : ''}<button type="button" class="btn" data-act="close">Vazgeç</button><button class="btn pri">Kaydet</button></div></form>`);
+}
+function customerForm(c) {
+  openModal(`<form data-form="customer" data-id="${c.id || ''}">${mhead(c.id ? 'Müşteriyi düzenle' : 'Yeni müşteri')}
+    <div class="f"><label>Ad soyad *</label><input name="name" required value="${esc(c.name || '')}"></div>
+    <div class="f"><label>Telefon</label><input name="phone" type="tel" value="${esc(c.phone || '')}"></div>
+    <div class="f"><label>Notlar</label><textarea name="notes">${esc(c.notes || '')}</textarea></div>
+    <div class="mfoot">${c.id ? '<button type="button" class="btn danger" data-act="delCustomer" data-id="' + c.id + '" style="margin-right:auto">Sil</button>' : ''}<button type="button" class="btn" data-act="close">Vazgeç</button><button class="btn pri">Kaydet</button></div></form>`);
+}
+
+function findOrCreateCustomer(name, phone) {
+  name = name.trim(); const p = waPhone(phone);
+  let c = live('customers').find(x => p && waPhone(x.phone) === p) || live('customers').find(x => norm(x.name) === norm(name) && (!p || !x.phone));
+  if (c) {
+    if (c.name !== name || (phone && c.phone !== phone)) { c = { ...c, name, phone: phone || c.phone }; upsert('customers', c); }
+    return c;
+  }
+  c = { id: uid(), name, phone: phone.trim(), notes: '', createdAt: Date.now() };
+  upsert('customers', c); return c;
+}
+
+const FORMS = {
+  async event(f, fd) {
+    const id = f.dataset.id; const old = id ? byId('events', id) : null;
+    const c = findOrCreateCustomer(fd.get('cname'), fd.get('cphone') || '');
+    const services = [];
+    f.querySelectorAll('.svc').forEach((row, i) => { if (row.querySelector(`[name=svc${i}]`).checked) { const pi = row.querySelector(`[name=svcp${i}]`); services.push({ name: pi.dataset.name, price: parseMoney(pi.value) }); } });
+    const type = fd.get('type');
+    const e = {
+      ...(old || {}), id: id || uid(), customerId: c.id, type, status: fd.get('status'), date: fd.get('date'),
+      start: fd.get('start'), end: fd.get('end'), guests: fd.get('guests'), salon: fd.get('salon'),
+      basePrice: parseMoney(fd.get('basePrice')), discount: parseMoney(fd.get('discount')), services, notes: fd.get('notes').trim()
+    };
+    if (!old) {
+      e.createdAt = Date.now();
+      const tpl = S.settings.taskTemplates[type] || S.settings.taskTemplates['Genel'] || [];
+      e.tasks = tpl.map(t => ({ id: uid(), title: t, done: false }));
+    }
+    const conf = e.status !== 'İptal' ? conflicts(e) : [];
+    if (conf.length && !f.dataset.confirmed) {
+      f.dataset.confirmed = '1';
+      $('#conflictBox').innerHTML = `<div class="warnbox">⚠︎ Bu saatte aynı salonda başka rezervasyon var: ${conf.map(o => esc(evTitle(o) + ' ' + (o.start || '') + '–' + (o.end || ''))).join(', ')}. Yine de kaydetmek için tekrar “Kaydet”e basın.</div>`;
+      return false;
+    }
+    await upsert('events', e);
+    const dep = parseMoney(fd.get('deposit'));
+    if (!old && dep > 0) {
+      await upsert('payments', { id: uid(), eventId: e.id, amount: dep, date: today(), kind: 'Kapora', method: fd.get('depMethod') || 'Nakit', note: '' });
+      const k = e.tasks.find(t => /kapora/i.test(t.title)); if (k) { k.done = true; await upsert('events', e); }
+    }
+    toast(old ? 'Rezervasyon güncellendi' : 'Rezervasyon kaydedildi');
+    if (!old) location.hash = '#/etkinlik/' + e.id;
+  },
+  async payment(f, fd) {
+    const amount = parseMoney(fd.get('amount')); if (amount <= 0) { toast('Tutar girin'); return false; }
+    const old = f.dataset.id ? byId('payments', f.dataset.id) : {};
+    await upsert('payments', { ...old, id: f.dataset.id || uid(), eventId: fd.get('eventId'), amount, date: fd.get('date') || today(), kind: fd.get('kind'), method: fd.get('method'), note: fd.get('note').trim() });
+    toast('Ödeme kaydedildi');
+  },
+  async expense(f, fd) {
+    const amount = parseMoney(fd.get('amount')); if (amount <= 0) { toast('Tutar girin'); return false; }
+    const old = f.dataset.id ? byId('expenses', f.dataset.id) : {};
+    await upsert('expenses', { ...old, id: f.dataset.id || uid(), amount, date: fd.get('date') || today(), category: fd.get('category'), note: fd.get('note').trim(), eventId: fd.get('eventId') || '' });
+    toast('Gider kaydedildi');
+  },
+  async customer(f, fd) {
+    const old = f.dataset.id ? byId('customers', f.dataset.id) : {};
+    await upsert('customers', { ...old, id: f.dataset.id || uid(), name: fd.get('name').trim(), phone: fd.get('phone').trim(), notes: fd.get('notes').trim() });
+    toast('Müşteri kaydedildi');
+  },
+  async addTask(f, fd) {
+    const e = byId('events', f.dataset.ev); const title = fd.get('title').trim(); if (!e || !title) return false;
+    e.tasks = [...(e.tasks || []), { id: uid(), title, done: false }]; await upsert('events', e);
+  },
+  async gh(f, fd) {
+    META.gh = { owner: fd.get('owner').trim(), repo: fd.get('repo').trim(), token: fd.get('token').trim(), path: fd.get('path').trim() || 'data.json' };
+    META.lastError = ''; await KV.set('meta', META);
+    if (!ghReady()) { toast('Kullanıcı adı, depo ve token gerekli'); return false; }
+    await sync(true);
+  },
+  async biz(f, fd) {
+    const lines = k => String(fd.get(k) || '').split('\n').map(s => s.trim()).filter(Boolean);
+    const st = S.settings;
+    st.bizName = fd.get('bizName').trim(); st.bizPhone = fd.get('bizPhone').trim(); st.bizAddress = fd.get('bizAddress').trim();
+    st.eventTypes = lines('eventTypes').length ? lines('eventTypes') : st.eventTypes;
+    st.salons = lines('salons').length ? lines('salons') : st.salons;
+    st.expenseCats = lines('expenseCats').length ? lines('expenseCats') : st.expenseCats;
+    st.services = lines('services').map(l => { const [n, p] = l.split('='); return { name: n.trim(), price: parseMoney(p) }; }).filter(s => s.name);
+    const tt = {};
+    for (const [k, v] of fd.entries()) if (k.startsWith('tpl:')) { const arr = String(v).split('\n').map(s => s.trim()).filter(Boolean); if (arr.length) tt[k.slice(4)] = arr; }
+    const nn = String(fd.get('newTplName') || '').trim(); if (nn && !tt[nn]) tt[nn] = [...(tt['Genel'] || [])];
+    if (!tt['Genel']) tt['Genel'] = DEFAULT_SETTINGS().taskTemplates['Genel'];
+    st.taskTemplates = tt;
+    await saveSettings(); toast('Ayarlar kaydedildi');
+  }
+};
+
+/* ---------- etkileşimler ---------- */
+const ACT = {
+  close: () => closeModal(),
+  sync: () => sync(true),
+  print: () => window.print(),
+  newEvent: el => {
+    const st = S.settings;
+    eventForm({ date: el.dataset.date || (location.hash.startsWith('#/takvim') ? UI.calSel : today()), customerId: el.dataset.cust || '', status: 'Kesin', type: st.eventTypes[0] });
+  },
+  editEvent: el => eventForm(byId('events', el.dataset.id)),
+  newPayment: el => paymentForm({ eventId: el.dataset.ev || '' }),
+  editPayment: el => paymentForm(byId('payments', el.dataset.id)),
+  newExpense: el => expenseForm({ eventId: el.dataset.ev || '' }),
+  editExpense: el => expenseForm(byId('expenses', el.dataset.id)),
+  newCustomer: () => customerForm({}),
+  editCustomer: el => customerForm(byId('customers', el.dataset.id)),
+  async delPayment(el) { if (confirm('Bu ödeme silinsin mi?')) { await remove('payments', el.dataset.id); closeModal(); render(); toast('Silindi'); } },
+  async delExpense(el) { if (confirm('Bu gider silinsin mi?')) { await remove('expenses', el.dataset.id); closeModal(); render(); toast('Silindi'); } },
+  async delCustomer(el) {
+    const n = live('events').filter(e => e.customerId === el.dataset.id).length;
+    if (n) { alert(`Bu müşterinin ${n} rezervasyonu var. Önce rezervasyonları silin.`); return; }
+    if (confirm('Müşteri silinsin mi?')) { await remove('customers', el.dataset.id); closeModal(); location.hash = '#/musteriler'; toast('Silindi'); }
+  },
+  async delEvent(el) {
+    const pays = eventPayments(el.dataset.id);
+    if (!confirm(`Rezervasyon${pays.length ? ' ve ' + pays.length + ' ödeme kaydı' : ''} silinsin mi? İptal etmek için “İptal” durumunu kullanmanız önerilir.`)) return;
+    for (const p of pays) await remove('payments', p.id);
+    await remove('events', el.dataset.id); location.hash = '#/rezervasyonlar'; toast('Silindi');
+  },
+  async setStatus(el) {
+    const e = byId('events', el.dataset.id); e.status = el.dataset.s;
+    if (e.status === 'Tamamlandı' && eventBalance(e) > 0 && !confirm(`Kalan bakiye ${money(eventBalance(e))}. Yine de tamamlandı olarak işaretlensin mi?`)) return;
+    await upsert('events', e); render();
+  },
+  async toggleTask(el, ev) {
+    ev.stopPropagation();
+    const e = byId('events', el.dataset.ev); const k = (e.tasks || []).find(t => t.id === el.dataset.task); if (!k) return;
+    k.done = el.checked; await upsert('events', e);
+    const lab = el.closest('.check'); if (lab) lab.classList.toggle('done', k.done);
+    if (location.hash.startsWith('#/etkinlik')) render();
+  },
+  async delTask(el, ev) {
+    ev.preventDefault();
+    const e = byId('events', el.dataset.ev); e.tasks = (e.tasks || []).filter(t => t.id !== el.dataset.task); await upsert('events', e); render();
+  },
+  calDay: el => { UI.calSel = el.dataset.d; const d = parseYmd(el.dataset.d); UI.calY = d.getFullYear(); UI.calM = d.getMonth(); render(); setTimeout(() => document.querySelectorAll('.card')[1]?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30); },
+  calMove: el => { UI.calM += Number(el.dataset.n); if (UI.calM < 0) { UI.calM = 11; UI.calY--; } if (UI.calM > 11) { UI.calM = 0; UI.calY++; } render(); },
+  calToday: () => { const d = new Date(); UI.calY = d.getFullYear(); UI.calM = d.getMonth(); UI.calSel = today(); render(); },
+  resFilter: el => { UI.resFilter = el.dataset.k; render(); },
+  kasaTab: el => { UI.kasaTab = el.dataset.k; render(); },
+  async ghOff() { if (!confirm('GitHub bağlantısı bu cihazdan kaldırılsın mı? Veriler cihazda kalır.')) return; META.gh = { owner: '', repo: '', path: 'data.json', token: '' }; META.lastError = ''; await KV.set('meta', META); render(); updateSyncBadge(); },
+  exportJson: () => download(`davetkar-yedek-${today()}.json`, JSON.stringify(S, null, 1), 'application/json'),
+  async showBackups() {
+    const keys = (await KV.keys()).filter(k => String(k).startsWith('bk-')).sort().reverse();
+    openModal(`${mhead('Günlük yedekler')}<p class="m">Cihaz her gün ilk açılışta bir yedek alır. Geri yüklemek mevcut verinin yerine geçer (önce bugünün yedeği alınır).</p>
+      <div class="list">${keys.map(k => `<div class="row"><div class="grow t">${esc(fmtDate(k.slice(3)))}</div><button class="btn sm" data-act="restoreBk" data-k="${esc(k)}">Geri yükle</button></div>`).join('') || '<div class="empty">Henüz yedek yok.</div>'}</div>`);
+  },
+  async restoreBk(el) {
+    if (!confirm('Bu yedek geri yüklensin mi? Şu anki veriler bu yedekle değiştirilecek.')) return;
+    const data = await KV.get(el.dataset.k); await replaceAll(data); closeModal();
+  },
+  csv: () => {
+    const mon = UI.kasaMonth; const rows = [['Tarih', 'Tür', 'Kategori/Ödeme türü', 'Yöntem', 'Etkinlik', 'Açıklama', 'Tutar']];
+    for (const p of live('payments').filter(p => p.date.startsWith(mon))) { const e = byId('events', p.eventId); rows.push([p.date, 'Tahsilat', p.kind, p.method, e ? evTitle(e) : '', p.note || '', String(signed(p)).replace('.', ',')]); }
+    for (const x of live('expenses').filter(x => x.date.startsWith(mon))) { const e = byId('events', x.eventId); rows.push([x.date, 'Gider', x.category, '', e ? evTitle(e) : '', x.note || '', String(-(Number(x.amount) || 0)).replace('.', ',')]); }
+    rows.sort((a, b) => a === rows[0] ? -1 : b === rows[0] ? 1 : a[0].localeCompare(b[0]));
+    download(`davetkar-kasa-${mon}.csv`, '﻿' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n'), 'text/csv');
+  }
+};
+async function replaceAll(data) {
+  await KV.set('bk-' + today() + '-once-' + Date.now().toString(36), S);
+  const incoming = normalizeState(data); const now = Date.now();
+  // geri yüklenen kayıtlar en yeni sayılsın; yedekte olmayanlar silinmiş işaretlensin ki eşitlemede geri gelmesin
+  const ids = {}; for (const c of COLLS) { ids[c] = new Set(incoming[c].map(r => r.id)); incoming[c].forEach(r => r.updatedAt = now); }
+  for (const c of COLLS) for (const r of S[c]) if (!ids[c].has(r.id)) incoming[c].push({ id: r.id, deleted: true, updatedAt: now });
+  incoming.settings.updatedAt = now;
+  S = incoming; await persist(); render(); toast('Geri yüklendi');
+}
+function download(name, text, type) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  const fn = ACT[el.dataset.act]; if (!fn) return;
+  if (el.tagName !== 'INPUT') e.preventDefault();
+  fn(el, e);
+});
+document.addEventListener('submit', async e => {
+  const f = e.target.closest('[data-form]'); if (!f) return; e.preventDefault();
+  const btn = f.querySelector('button:not([type=button])'); if (btn) btn.disabled = true;
+  try {
+    const r = await FORMS[f.dataset.form](f, new FormData(f));
+    if (r !== false) { if (f.closest('dialog')) closeModal(); render(); }
+  } catch (err) { console.error(err); toast('Hata: ' + (err.message || err), 5000); }
+  finally { if (btn) btn.disabled = false; }
+});
+let inputT;
+document.addEventListener('input', e => {
+  const k = e.target.dataset.input; if (!k) return;
+  if (k === 'resQ' || k === 'custQ') { UI.q = e.target.value; clearTimeout(inputT); inputT = setTimeout(() => { const pos = e.target.selectionStart; render(); const i = $(`[data-input=${k}]`); if (i) { i.focus(); try { i.setSelectionRange(pos, pos); } catch (_) {} } }, 200); }
+  if (k === 'custPick') { const c = live('customers').find(x => x.name === e.target.value); const ph = e.target.form?.cphone; if (c && ph && !ph.value) ph.value = c.phone || ''; }
+});
+document.addEventListener('change', async e => {
+  const k = e.target.dataset.input; if (!k) return;
+  if (k === 'resStatus') { UI.resStatus = e.target.value; render(); }
+  if (k === 'kasaMonth' && e.target.value) { UI.kasaMonth = e.target.value; render(); }
+  if (k === 'importJson') {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (!data || !Array.isArray(data.events)) throw new Error('Bu bir Davetkar yedek dosyası değil');
+      if (confirm(`Yedekte ${data.events.length} rezervasyon, ${(data.payments || []).length} ödeme var. Mevcut verilerin yerine geçsin mi?`)) await replaceAll(data);
+    } catch (err) { toast('Dosya okunamadı: ' + err.message, 5000); }
+    e.target.value = '';
+  }
+});
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+window.addEventListener('hashchange', () => { UI.q = ''; closeModal(); render(); });
+window.addEventListener('online', () => scheduleSync(500));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleSync(300); });
+
+/* ---------- açılış ---------- */
+(async function boot() {
+  await KV.init();
+  try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (_) {}
+  const st = await KV.get('state'); if (st) S = normalizeState(st);
+  const m = await KV.get('meta'); if (m) META = Object.assign(META, m, { gh: Object.assign(META.gh, m.gh || {}) });
+  await dailyBackup().catch(() => {});
+  render(); updateSyncBadge();
+  if (ghReady()) sync();
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
