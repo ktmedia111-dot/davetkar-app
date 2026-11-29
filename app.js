@@ -3,10 +3,13 @@
    Dış kütüphane yok: yıllarca bakım gerektirmeden çalışması için düz JavaScript. */
 'use strict';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const SCHEMA = 1;
 const COLLS = ['customers', 'events', 'payments', 'expenses'];
 const STATUSES = ['Opsiyon', 'Kesin', 'Tamamlandı', 'İptal'];
+// Kayıtta kısa anahtar tutulur, ekranda açık adı gösterilir (eski kayıtlar da aynen çalışır)
+const STATUS_LABEL = { Opsiyon: 'Anlaşma aşamasında', Kesin: 'Anlaşma yapıldı', Tamamlandı: 'Tamamlandı', İptal: 'İptal edildi' };
+const sl = s => STATUS_LABEL[s] || s;
 const METHODS = ['Nakit', 'Kredi kartı', 'Havale/EFT'];
 const KINDS = ['Kapora', 'Ara ödeme', 'Kalan ödeme', 'İade'];
 
@@ -156,7 +159,7 @@ const eventPaid = id => eventPayments(id).reduce((a, p) => a + signed(p), 0);
 const eventBalance = e => e.status === 'İptal' ? 0 : eventTotal(e) - eventPaid(e.id);
 const taskProgress = e => { const t = e.tasks || []; return t.length ? Math.round(100 * t.filter(x => x.done).length / t.length) : 0; };
 const custOf = e => byId('customers', e.customerId) || { name: '(müşteri silinmiş)', phone: '' };
-const evTitle = e => `${custOf(e).name} · ${e.type}`;
+const evTitle = e => e.title || `${custOf(e).name} · ${e.type}`;
 const sortEv = (a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || ''));
 const toMin = t => { if (!t) return null; const [h, m] = t.split(':').map(Number); return h * 60 + (m || 0); };
 function conflicts(ev) {
@@ -278,24 +281,28 @@ function updateSyncBadge() {
 
 /* ---------- görünümler ---------- */
 const VIEWS = {};
-function render() {
+const AFTER = {};
+function render(o = {}) {
   const h = location.hash.replace(/^#\/?/, '');
-  const [name, id] = h.split('/');
+  let [name, id] = h.split('/');
+  if (name === 'kasa') name = 'finans';
   const v = VIEWS[name || 'pano'] ? (name || 'pano') : 'pano';
   document.querySelectorAll('#nav a').forEach(a => {
     const r = a.dataset.r; a.classList.toggle('on', r === v || (v === 'etkinlik' && r === 'rezervasyonlar') || (v === 'musteri' && r === 'musteriler'));
   });
+  const y = window.scrollY;
   $('#view').innerHTML = VIEWS[v](id ? decodeURIComponent(id) : undefined);
-  window.scrollTo(0, 0);
+  if (AFTER[v]) AFTER[v]();
+  window.scrollTo(0, o.keep ? y : 0);
 }
 
 function evRow(e, opts = {}) {
   const d = parseYmd(e.date); const bal = eventBalance(e); const c = custOf(e);
   return `<a class="row" href="#/etkinlik/${e.id}">
     <div class="date-chip"><b>${d.getDate()}</b><small>${d.toLocaleDateString('tr-TR', { month: 'short' })}</small></div>
-    <div class="grow"><div class="t">${esc(c.name)} · ${esc(e.type)}</div>
-      <div class="m">${esc(fmtDate(e.date, { weekday: 'long' }))}${e.start ? ' · ' + esc(e.start) + (e.end ? '–' + esc(e.end) : '') : ''}${e.guests ? ' · ' + esc(e.guests) + ' kişi' : ''}${opts.tasks && (e.tasks || []).length ? ' · görev %' + taskProgress(e) : ''}</div></div>
-    <div class="r"><span class="badge b-${esc(e.status)}">${esc(e.status)}</span>
+    <div class="grow"><div class="t">${esc(evTitle(e))}</div>
+      <div class="m">${e.title ? esc(e.type) + ' · ' : ''}${esc(fmtDate(e.date, { weekday: 'long' }))}${e.start ? ' · ' + esc(e.start) + (e.end ? '–' + esc(e.end) : '') : ''}${e.guests ? ' · ' + esc(e.guests) + ' kişi' : ''}${opts.tasks && (e.tasks || []).length ? ' · görev %' + taskProgress(e) : ''}</div></div>
+    <div class="r"><span class="badge b-${esc(e.status)}">${esc(sl(e.status))}</span>
       <div class="m ${bal > 0 ? 'neg' : ''}">${bal > 0 ? 'Kalan ' + money(bal) : (e.status === 'İptal' ? '' : 'Ödendi')}</div></div></a>`;
 }
 
@@ -326,7 +333,7 @@ VIEWS.pano = () => {
       <div class="card"><h2>Bu haftanın yapılacakları</h2><div class="list">${tasks.slice(0, 12).map(({ e, k }) => `
         <label class="check"><input type="checkbox" data-act="toggleTask" data-ev="${e.id}" data-task="${k.id}"><span class="grow"><b>${esc(k.title)}</b><br><small class="m">${esc(evTitle(e))} · ${esc(fmtDate(e.date, { day: 'numeric', month: 'short' }))}</small></span></label>`).join('') || '<div class="empty">Bu hafta bekleyen görev yok.</div>'}
         ${tasks.length > 12 ? `<div class="m" style="padding-top:8px">+${tasks.length - 12} görev daha</div>` : ''}</div></div>
-      ${opsiyon.length ? `<div class="card"><h2>Opsiyonlar — kesinleştirilecek</h2><div class="list">${opsiyon.map(e => evRow(e)).join('')}</div></div>` : ''}
+      ${opsiyon.length ? `<div class="card"><h2>Anlaşma aşamasında — takip edilecek</h2><div class="list">${opsiyon.map(e => evRow(e)).join('')}</div></div>` : ''}
       ${overdue.length ? `<div class="card"><h2>Geçmiş ama kapatılmamış</h2><p class="m" style="margin-top:-6px">Kalan ödemeyi alıp “Tamamlandı” yapın.</p><div class="list">${overdue.map(e => evRow(e)).join('')}</div></div>` : ''}
     </div>
   </div>`;
@@ -345,7 +352,7 @@ VIEWS.takvim = () => {
     const list = (byDate[k] || []).sort(sortEv);
     cells += `<div class="day ${d.getMonth() !== m ? 'out' : ''} ${k === t ? 'today' : ''} ${k === UI.calSel ? 'sel' : ''}" data-act="calDay" data-d="${k}">
       <span class="n">${d.getDate()}</span>
-      ${list.slice(0, 3).map(e => `<span class="ev ${esc(e.status)}">${esc(e.start || '')} ${esc(custOf(e).name)}</span>`).join('')}${list.length > 3 ? `<span class="m">+${list.length - 3}</span>` : ''}
+      ${list.slice(0, 3).map(e => `<span class="ev ${esc(e.status)}">${esc(e.start || '')} ${esc(e.title || custOf(e).name)}</span>`).join('')}${list.length > 3 ? `<span class="m">+${list.length - 3}</span>` : ''}
       <span class="dots">${list.map(e => `<i class="${esc(e.status)}"></i>`).join('')}</span></div>`;
   }
   const sel = (byDate[UI.calSel] || []).sort(sortEv);
@@ -368,12 +375,12 @@ VIEWS.rezervasyonlar = () => {
   if (UI.resFilter === 'gecmis') evs = evs.filter(e => e.date < t);
   if (UI.resFilter === 'borclu') evs = evs.filter(e => eventBalance(e) > 0);
   if (UI.resStatus) evs = evs.filter(e => e.status === UI.resStatus);
-  if (q) evs = evs.filter(e => { const c = custOf(e); return norm(c.name + ' ' + c.phone + ' ' + e.type + ' ' + e.notes + ' ' + e.date).includes(q); });
+  if (q) evs = evs.filter(e => { const c = custOf(e); return norm((e.title || '') + ' ' + c.name + ' ' + c.phone + ' ' + (c.email || '') + ' ' + e.type + ' ' + e.notes + ' ' + e.date).includes(q); });
   evs.sort(sortEv); if (UI.resFilter === 'gecmis') evs.reverse();
   return `<div class="head"><div><h1>Rezervasyonlar</h1><p class="sub">${evs.length} kayıt</p></div><button class="btn gold" data-act="newEvent">+ Yeni rezervasyon</button></div>
   <div class="tabs">${[['yaklasan', 'Yaklaşan'], ['gecmis', 'Geçmiş'], ['borclu', 'Bakiyesi olan'], ['tumu', 'Tümü']].map(([k, l]) => `<button class="${UI.resFilter === k ? 'on' : ''}" data-act="resFilter" data-k="${k}">${l}</button>`).join('')}</div>
   <div class="toolbar"><input type="search" placeholder="Ara: isim, telefon, tür…" value="${esc(UI.q)}" data-input="resQ">
-    <select data-input="resStatus"><option value="">Tüm durumlar</option>${STATUSES.map(s => `<option ${UI.resStatus === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+    <select data-input="resStatus"><option value="">Tüm durumlar</option>${STATUSES.map(s => `<option value="${s}" ${UI.resStatus === s ? 'selected' : ''}>${sl(s)}</option>`).join('')}</select></div>
   <div class="card"><div class="list" id="resList">${evs.map(e => evRow(e, { tasks: true })).join('') || '<div class="empty">Kayıt bulunamadı.</div>'}</div></div>`;
 };
 
@@ -386,14 +393,14 @@ VIEWS.etkinlik = id => {
   const expSum = exps.reduce((a, x) => a + (Number(x.amount) || 0), 0);
   const conf = e.status !== 'İptal' ? conflicts(e) : [];
   const pct = total > 0 ? Math.min(100, Math.round(100 * paid / total)) : 0;
-  return `<div class="head"><div><p class="m no-print"><a href="#/rezervasyonlar">‹ Rezervasyonlar</a></p><h1>${esc(c.name)} · ${esc(e.type)}</h1>
-    <p class="sub">${esc(fmtDate(e.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))}${e.start ? ' · ' + esc(e.start) + (e.end ? '–' + esc(e.end) : '') : ''} <span class="badge b-${esc(e.status)}">${esc(e.status)}</span></p></div>
+  return `<div class="head"><div><p class="m no-print"><a href="#/rezervasyonlar">‹ Rezervasyonlar</a></p><h1>${esc(evTitle(e))}</h1>
+    <p class="sub">${e.title ? esc(e.type) + ' · ' : ''}${esc(fmtDate(e.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))}${e.start ? ' · ' + esc(e.start) + (e.end ? '–' + esc(e.end) : '') : ''} <span class="badge b-${esc(e.status)}">${esc(sl(e.status))}</span></p></div>
     <div class="btns no-print"><button class="btn" data-act="editEvent" data-id="${e.id}">Düzenle</button><button class="btn" data-act="print">Yazdır</button></div></div>
   ${conf.length ? `<div class="warnbox">⚠︎ Aynı salonda saat çakışması: ${conf.map(o => `<a href="#/etkinlik/${o.id}">${esc(evTitle(o))} ${esc(o.start || '')}</a>`).join(', ')}</div>` : ''}
   <div class="grid g2">
     <div class="grid" style="align-content:start">
       <div class="card"><h2>Ödeme durumu</h2>
-        <div class="money"><div><small>Toplam</small><b>${money(total)}</b></div><div><small>Ödenen</small><b class="pos">${money(paid)}</b></div><div><small>Kalan</small><b class="${bal > 0 ? 'neg' : ''}">${money(bal)}</b></div></div>
+        <div class="money"><div><small>İş bedeli</small><b>${money(total)}</b></div><div><small>Alınan kapora</small><b>${money(kapSum(pays))}</b></div><div><small>Toplam ödenen</small><b class="pos">${money(paid)}</b></div><div><small>Kalan</small><b class="${bal > 0 ? 'neg' : ''}">${money(bal)}</b></div></div>
         <div class="bar"><i style="width:${pct}%"></i></div>
         <h3 style="margin-top:16px">Tahsilatlar</h3>
         <table><tbody>${pays.map(p => `<tr><td>${esc(fmtDate(p.date, { day: 'numeric', month: 'short', year: '2-digit' }))}</td><td>${esc(p.kind)}<br><small class="m">${esc(p.method)}${p.note ? ' · ' + esc(p.note) : ''}</small></td><td class="num ${p.kind === 'İade' ? 'neg' : ''}">${p.kind === 'İade' ? '−' : ''}${money(p.amount)}</td><td class="num no-print"><button class="btn sm" data-act="editPayment" data-id="${p.id}">Düzenle</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">Henüz ödeme yok.</td></tr>'}</tbody></table>
@@ -404,9 +411,11 @@ VIEWS.etkinlik = id => {
       <div class="card"><h2>Detaylar</h2><dl class="kv">
         <dt>Müşteri</dt><dd><a href="#/musteri/${e.customerId}">${esc(c.name)}</a></dd>
         <dt>Telefon</dt><dd>${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : '—'}</dd>
-        <dt>Salon</dt><dd>${esc(e.salon || '—')}</dd>
+        <dt>E-posta</dt><dd>${c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : '—'}</dd>
+        <dt>İş türü</dt><dd>${esc(e.type)}</dd>
+        ${S.settings.salons.length > 1 ? `<dt>Salon</dt><dd>${esc(e.salon || '—')}</dd>` : ''}
         <dt>Kişi sayısı</dt><dd>${esc(e.guests || '—')}</dd>
-        <dt>Paket / salon ücreti</dt><dd>${money(e.basePrice)}</dd>
+        <dt>İş bedeli</dt><dd>${money(e.basePrice)}</dd>
         ${(e.services || []).map(s => `<dt>${esc(s.name)}</dt><dd>${money(s.price)}</dd>`).join('')}
         ${Number(e.discount) ? `<dt>İndirim</dt><dd class="neg">−${money(e.discount)}</dd>` : ''}
         ${e.notes ? `<dt>Notlar</dt><dd style="white-space:pre-wrap;font-weight:400">${esc(e.notes)}</dd>` : ''}
@@ -422,7 +431,7 @@ VIEWS.etkinlik = id => {
         <a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'bilgi')}">Rezervasyon bilgisi</a>
         <a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'hatirlat')}">Etkinlik hatırlatma</a>
         ${bal > 0 ? `<a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'odeme')}">Ödeme hatırlatma</a>` : ''}</div>` : '<p class="m">Müşterinin telefonu yok.</p>'}</div>
-      <div class="card no-print"><h2>Durum</h2><div class="btns">${STATUSES.map(s => `<button class="btn sm ${e.status === s ? 'pri' : ''}" data-act="setStatus" data-id="${e.id}" data-s="${s}">${s}</button>`).join('')}</div>
+      <div class="card no-print"><h2>Durum</h2><div class="btns">${STATUSES.map(s => `<button class="btn sm ${e.status === s ? 'pri' : ''}" data-act="setStatus" data-id="${e.id}" data-s="${s}">${sl(s)}</button>`).join('')}</div>
         <p style="margin:14px 0 0"><button class="btn sm danger" data-act="delEvent" data-id="${e.id}">Rezervasyonu sil</button></p></div>
     </div>
   </div>`;
@@ -431,7 +440,7 @@ function waLink(e, kind) {
   const c = custOf(e), st = S.settings, bal = eventBalance(e);
   const when = `${fmtDate(e.date, { day: 'numeric', month: 'long', year: 'numeric', weekday: 'long' })}${e.start ? ' saat ' + e.start : ''}`;
   let msg;
-  if (kind === 'bilgi') msg = `Merhaba ${c.name}, ${st.bizName} olarak ${e.type} rezervasyonunuzu onaylıyoruz.\n📅 ${when}\n👥 ${e.guests || '-'} kişi\n💰 Toplam: ${money(eventTotal(e))}\n✅ Ödenen: ${money(eventPaid(e.id))}\n⏳ Kalan: ${money(bal)}\n📍 ${st.bizAddress}\nBizi tercih ettiğiniz için teşekkür ederiz ✨`;
+  if (kind === 'bilgi') msg = `Merhaba ${c.name}, ${st.bizName} olarak ${e.type} rezervasyonunuzu onaylıyoruz.\n📅 ${when}\n👥 ${e.guests || '-'} kişi\n💰 İş bedeli: ${money(eventTotal(e))}\n✅ Alınan kapora: ${money(kapSum(eventPayments(e.id)))}\n✅ Toplam ödenen: ${money(eventPaid(e.id))}\n⏳ Kalan: ${money(bal)}\n📍 ${st.bizAddress}\nBizi tercih ettiğiniz için teşekkür ederiz ✨`;
   else if (kind === 'hatirlat') msg = `Merhaba ${c.name}, ${when} tarihindeki ${e.type} etkinliğinizi hatırlatmak isteriz. Sizi ağırlamak için sabırsızlanıyoruz ✨\n📍 ${st.bizAddress}\n${st.bizName}`;
   else msg = `Merhaba ${c.name}, ${when} tarihli ${e.type} etkinliğiniz için kalan ödemeniz ${money(bal)}'dir. Bilginize sunarız.\n${st.bizName}`;
   return `https://wa.me/${waPhone(c.phone)}?text=${encodeURIComponent(msg)}`;
@@ -440,7 +449,7 @@ function waLink(e, kind) {
 VIEWS.musteriler = () => {
   const q = norm(UI.q);
   let cs = live('customers').sort((a, b) => a.name.localeCompare(b.name, 'tr'));
-  if (q) cs = cs.filter(c => norm(c.name + ' ' + c.phone + ' ' + (c.notes || '')).includes(q));
+  if (q) cs = cs.filter(c => norm(c.name + ' ' + c.phone + ' ' + (c.email || '') + ' ' + (c.notes || '')).includes(q));
   return `<div class="head"><div><h1>Müşteriler</h1><p class="sub">${cs.length} kişi</p></div><button class="btn" data-act="newCustomer">+ Müşteri</button></div>
   <div class="toolbar"><input type="search" placeholder="İsim veya telefon ara…" value="${esc(UI.q)}" data-input="custQ"></div>
   <div class="card"><div class="list">${cs.map(c => {
@@ -452,44 +461,112 @@ VIEWS.musteri = id => {
   const c = byId('customers', id); if (!c) return `<div class="card empty">Müşteri bulunamadı.</div>`;
   const evs = live('events').filter(e => e.customerId === c.id).sort(sortEv).reverse();
   const paid = evs.reduce((a, e) => a + eventPaid(e.id), 0);
-  return `<div class="head"><div><p class="m"><a href="#/musteriler">‹ Müşteriler</a></p><h1>${esc(c.name)}</h1><p class="sub">${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : 'telefon yok'} · toplam ödeme ${money(paid)}</p></div>
+  return `<div class="head"><div><p class="m"><a href="#/musteriler">‹ Müşteriler</a></p><h1>${esc(c.name)}</h1><p class="sub">${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : 'telefon yok'}${c.email ? ` · <a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : ''} · toplam ödeme ${money(paid)}</p></div>
   <div class="btns">${c.phone ? `<a class="btn wa" target="_blank" rel="noopener" href="https://wa.me/${waPhone(c.phone)}">WhatsApp</a>` : ''}<button class="btn" data-act="editCustomer" data-id="${c.id}">Düzenle</button><button class="btn gold" data-act="newEvent" data-cust="${c.id}">+ Rezervasyon</button></div></div>
   ${c.notes ? `<div class="card" style="margin-bottom:16px;white-space:pre-wrap">${esc(c.notes)}</div>` : ''}
   <div class="card"><h2>Etkinlikleri</h2><div class="list">${evs.map(e => evRow(e)).join('') || '<div class="empty">Etkinlik yok.</div>'}</div></div>`;
 };
 
-VIEWS.kasa = () => {
+const kapSum = list => list.filter(p => p.kind === 'Kapora').reduce((a, p) => a + (Number(p.amount) || 0), 0);
+function monthAgg(k) {
+  const pays = live('payments').filter(p => p.date.startsWith(k));
+  const kap = kapSum(pays), all = pays.reduce((a, p) => a + signed(p), 0);
+  const gid = live('expenses').filter(x => x.date.startsWith(k)).reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const n = live('events').filter(e => e.date.startsWith(k) && e.status !== 'İptal').length;
+  return { k, kap, oth: all - kap, all, gid, n };
+}
+const monLong = k => new Date(+k.slice(0, 4), +k.slice(5, 7) - 1, 1).toLocaleDateString('tr-TR', { month: 'long', year: 'numeric' });
+const COMPACT = new Intl.NumberFormat('tr-TR', { notation: 'compact', maximumFractionDigits: 1 });
+const niceStep = x => { const p = Math.pow(10, Math.floor(Math.log10(x || 1))), n = x / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p; };
+function barPath(x, y, w, h, r) { // yalnız üst uç yuvarlak, taban düz
+  if (h <= 0) return ''; r = Math.min(r, h, w / 2);
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+}
+function drawFinChart() {
+  const box = $('#finChart'); if (!box) return;
+  const yy = UI.kasaMonth.slice(0, 4), sel = UI.kasaMonth;
+  const rows = Array.from({ length: 12 }, (_, i) => monthAgg(`${yy}-${pad(i + 1)}`));
+  const W = Math.max(300, Math.round(box.clientWidth)), H = W < 500 ? 210 : 250, L = W < 500 ? 38 : 48, R = 4, T = 10, B = 26, ph = H - T - B;
+  const gw = (W - L - R) / 12, bw = Math.max(5, Math.min(18, gw * 0.3));
+  const max = Math.max(1, ...rows.map(r => Math.max(r.kap + Math.max(0, r.oth), r.gid)));
+  const step = niceStep(max / 4), top = Math.ceil(max / step) * step, base = T + ph;
+  let g = '';
+  for (let v = 0; v <= top + step / 2; v += step) { const y = base - (v / top) * ph; g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" class="${v ? 'grid' : 'base'}"/><text x="${L - 6}" y="${y + 4}" class="ax" text-anchor="end">${v ? COMPACT.format(v) : '0'}</text>`; }
+  rows.forEach((r, i) => {
+    const x0 = L + gw * i, cx = x0 + gw / 2, on = r.k === sel;
+    if (on) g = `<rect x="${x0 + 1}" y="${T}" width="${gw - 2}" height="${ph}" rx="6" class="selbg"/>` + g;
+    const x1 = cx - bw - 1, x2 = cx + 1, kh = (r.kap / top) * ph, oh = (Math.max(0, r.oth) / top) * ph, gh = (r.gid / top) * ph;
+    if (kh > 0) g += `<path d="${barPath(x1, base - kh, bw, kh, oh > 0 ? 0 : 4)}" class="s1"/>`;
+    if (oh > 0) g += `<path d="${barPath(x1, base - kh - (kh > 0 ? 2 : 0) - oh, bw, oh, 4)}" class="s2"/>`;
+    if (gh > 0) g += `<path d="${barPath(x2, base - gh, bw, gh, 4)}" class="s3"/>`;
+    const m = new Date(+yy, i, 1).toLocaleDateString('tr-TR', { month: 'short' });
+    g += `<text x="${cx}" y="${H - 8}" class="ax${on ? ' on' : ''}" text-anchor="middle">${esc(gw < 22 ? m.slice(0, 1) : m.slice(0, 3))}</text>`;
+    const tip = [monLong(r.k), `s1|Kapora|${money(r.kap)}`, `s2|Diğer tahsilat|${money(r.oth)}`, `s3|Gider|${money(r.gid)}`, `|Net|${money(r.all - r.gid)}`].join('~');
+    g += `<rect x="${x0}" y="0" width="${gw}" height="${H}" class="hit" data-act="chartMonth" data-k="${r.k}" data-tip="${esc(tip)}"/>`;
+  });
+  box.innerHTML = `<div class="legend"><span><i class="s1"></i>Kapora</span><span><i class="s2"></i>Diğer tahsilat</span><span><i class="s3"></i>Gider</span></div>
+    <div class="chart"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(yy)} aylık kapora, tahsilat ve gider grafiği">${g}</svg><div class="tip" hidden></div></div>`;
+}
+AFTER.finans = drawFinChart;
+let resizeT; window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(drawFinChart, 150); });
+function showTip(e) {
+  const hit = e.target.closest && e.target.closest('.hit'); const chart = hit && hit.closest('.chart');
+  document.querySelectorAll('.chart .tip').forEach(t => { if (!chart || !chart.contains(t)) t.hidden = true; });
+  if (!hit || e.pointerType === 'touch') return;
+  const tip = chart.querySelector('.tip'); const [head, ...lines] = hit.dataset.tip.split('~');
+  tip.innerHTML = `<b>${esc(head)}</b>` + lines.map(l => { const [c, k, v] = l.split('|'); return `<div>${c ? `<i class="${c}"></i>` : '<i></i>'}${esc(k)}: <b>${esc(v)}</b></div>`; }).join('');
+  tip.hidden = false;
+  const cr = chart.getBoundingClientRect(), x = e.clientX - cr.left, w = tip.offsetWidth;
+  tip.style.left = Math.max(0, Math.min(cr.width - w, x + 14 > cr.width - w ? x - w - 14 : x + 14)) + 'px';
+  tip.style.top = Math.max(0, e.clientY - cr.top - tip.offsetHeight / 2) + 'px';
+}
+document.addEventListener('pointermove', showTip);
+document.addEventListener('pointerleave', () => document.querySelectorAll('.chart .tip').forEach(t => t.hidden = true), true);
+
+VIEWS.finans = () => {
   const mon = UI.kasaMonth;
   const pays = live('payments').filter(p => p.date.startsWith(mon)).sort((a, b) => b.date.localeCompare(a.date));
   const exps = live('expenses').filter(x => x.date.startsWith(mon)).sort((a, b) => b.date.localeCompare(a.date));
-  const inc = pays.reduce((a, p) => a + signed(p), 0), exp = exps.reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const cur = monthAgg(mon);
   const byMethod = {}; for (const p of pays) byMethod[p.method] = (byMethod[p.method] || 0) + signed(p);
   const byCat = {}; for (const x of exps) byCat[x.category] = (byCat[x.category] || 0) + (Number(x.amount) || 0);
-  const [yy, mm] = mon.split('-').map(Number);
-  const yearRows = []; for (let i = 1; i <= 12; i++) {
-    const k = `${yy}-${pad(i)}`;
-    const a = live('payments').filter(p => p.date.startsWith(k)).reduce((s, p) => s + signed(p), 0);
-    const b = live('expenses').filter(x => x.date.startsWith(k)).reduce((s, x) => s + (Number(x.amount) || 0), 0);
-    const n = live('events').filter(e => e.date.startsWith(k) && e.status !== 'İptal').length;
-    yearRows.push({ k, a, b, n });
-  }
+  const yy = Number(mon.slice(0, 4));
+  const yearRows = Array.from({ length: 12 }, (_, i) => monthAgg(`${yy}-${pad(i + 1)}`));
+  const sum = (arr, f) => arr.reduce((a, r) => a + f(r), 0);
   const tab = UI.kasaTab;
   const evName = id => { const e = byId('events', id); return e ? evTitle(e) : '—'; };
+  const custName = id => { const e = byId('events', id); return e ? custOf(e).name : '—'; };
   let body;
-  if (tab === 'tahsilat') body = `<table><thead><tr><th>Tarih</th><th>Etkinlik</th><th class="hide-sm">Tür / yöntem</th><th class="num">Tutar</th></tr></thead><tbody>${pays.map(p => `<tr data-act="editPayment" data-id="${p.id}" style="cursor:pointer"><td>${esc(fmtDate(p.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(evName(p.eventId))}</td><td class="hide-sm">${esc(p.kind)} · ${esc(p.method)}</td><td class="num ${p.kind === 'İade' ? 'neg' : ''}">${p.kind === 'İade' ? '−' : ''}${money(p.amount)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Bu ay tahsilat yok.</td></tr>'}</tbody></table>`;
-  else if (tab === 'gider') body = `<table><thead><tr><th>Tarih</th><th>Kategori</th><th class="hide-sm">Açıklama</th><th class="num">Tutar</th></tr></thead><tbody>${exps.map(x => `<tr data-act="editExpense" data-id="${x.id}" style="cursor:pointer"><td>${esc(fmtDate(x.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(x.category)}</td><td class="hide-sm">${esc(x.note || '')}${x.eventId ? ' · ' + esc(evName(x.eventId)) : ''}</td><td class="num">${money(x.amount)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Bu ay gider yok.</td></tr>'}</tbody></table>`;
-  else if (tab === 'yil') body = `<table><thead><tr><th>${yy}</th><th class="num">Etkinlik</th><th class="num">Tahsilat</th><th class="num">Gider</th><th class="num">Net</th></tr></thead><tbody>${yearRows.map(r => `<tr><td style="text-transform:capitalize">${new Date(yy, Number(r.k.slice(5)) - 1, 1).toLocaleDateString('tr-TR', { month: 'long' })}</td><td class="num">${r.n}</td><td class="num">${money(r.a)}</td><td class="num">${money(r.b)}</td><td class="num ${r.a - r.b < 0 ? 'neg' : ''}">${money(r.a - r.b)}</td></tr>`).join('')}
-    <tr><th>Toplam</th><th class="num">${yearRows.reduce((s, r) => s + r.n, 0)}</th><th class="num">${money(yearRows.reduce((s, r) => s + r.a, 0))}</th><th class="num">${money(yearRows.reduce((s, r) => s + r.b, 0))}</th><th class="num">${money(yearRows.reduce((s, r) => s + r.a - r.b, 0))}</th></tr></tbody></table>`;
+  if (tab === 'kapora') {
+    const ks = pays.filter(p => p.kind === 'Kapora');
+    body = `<p class="m" style="margin-top:0">${esc(monLong(mon))} içinde alınan kaporalar</p>
+    <table><thead><tr><th>Tarih</th><th>Müşteri / iş</th><th class="hide-sm">Çalışma tarihi</th><th class="hide-sm">Yöntem</th><th class="num">Kapora</th></tr></thead><tbody>${ks.map(p => { const e = byId('events', p.eventId); return `<tr data-act="editPayment" data-id="${p.id}" style="cursor:pointer"><td>${esc(fmtDate(p.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(custName(p.eventId))}<br><small class="m">${esc(evName(p.eventId))}</small></td><td class="hide-sm">${e ? esc(fmtDate(e.date, { day: 'numeric', month: 'short', year: 'numeric' })) : '—'}</td><td class="hide-sm">${esc(p.method)}</td><td class="num">${money(p.amount)}</td></tr>`; }).join('') || '<tr><td colspan="5" class="empty">Bu ay kapora alınmadı.</td></tr>'}
+    ${ks.length ? `<tr><th colspan="2">Toplam ${ks.length} kapora</th><th class="hide-sm"></th><th class="hide-sm"></th><th class="num">${money(kapSum(ks))}</th></tr>` : ''}</tbody></table>`;
+  } else if (tab === 'is') {
+    const evs = live('events').filter(e => e.date.startsWith(mon) && e.status !== 'İptal').sort(sortEv);
+    const r = evs.map(e => { const ps = eventPayments(e.id); return { e, total: eventTotal(e), kap: kapSum(ps), paid: eventPaid(e.id), bal: eventBalance(e) }; });
+    body = `<p class="m" style="margin-top:0">Çalışma tarihi ${esc(monLong(mon))} olan işler — kimden ne kadar kapora ve tahsilat alındı</p>
+    <table><thead><tr><th>Müşteri / iş</th><th class="num hide-sm">İş bedeli</th><th class="num">Kapora</th><th class="num hide-sm">Tahsilat</th><th class="num">Kalan</th></tr></thead><tbody>${r.map(x => `<tr data-act="go" data-h="#/etkinlik/${x.e.id}" style="cursor:pointer"><td>${esc(custOf(x.e).name)}<br><small class="m">${esc(fmtDate(x.e.date, { day: 'numeric', month: 'short' }))} · ${esc(x.e.type)} · ${esc(sl(x.e.status))}</small></td><td class="num hide-sm">${money(x.total)}</td><td class="num">${money(x.kap)}</td><td class="num hide-sm">${money(x.paid)}</td><td class="num ${x.bal > 0 ? 'neg' : ''}">${money(x.bal)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Bu ay çalışma tarihi olan iş yok.</td></tr>'}
+    ${r.length ? `<tr><th>Toplam</th><th class="num hide-sm">${money(sum(r, x => x.total))}</th><th class="num">${money(sum(r, x => x.kap))}</th><th class="num hide-sm">${money(sum(r, x => x.paid))}</th><th class="num">${money(sum(r, x => x.bal))}</th></tr>` : ''}</tbody></table>`;
+  } else if (tab === 'tahsilat') body = `<table><thead><tr><th>Tarih</th><th>Müşteri / iş</th><th class="hide-sm">Tür / yöntem</th><th class="num">Tutar</th></tr></thead><tbody>${pays.map(p => `<tr data-act="editPayment" data-id="${p.id}" style="cursor:pointer"><td>${esc(fmtDate(p.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(custName(p.eventId))}<br><small class="m">${esc(p.kind)}</small></td><td class="hide-sm">${esc(p.kind)} · ${esc(p.method)}</td><td class="num ${p.kind === 'İade' ? 'neg' : ''}">${p.kind === 'İade' ? '−' : ''}${money(p.amount)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Bu ay tahsilat yok.</td></tr>'}</tbody></table>`;
+  else if (tab === 'gider') body = `<div class="head" style="margin-bottom:8px"><p class="m" style="margin:0">${esc(monLong(mon))} giderleri</p><button class="btn gold sm" data-act="newExpense">+ Gider ekle</button></div>
+    <table><thead><tr><th>Tarih</th><th>Kategori</th><th class="hide-sm">Açıklama</th><th class="num">Tutar</th></tr></thead><tbody>${exps.map(x => `<tr data-act="editExpense" data-id="${x.id}" style="cursor:pointer"><td>${esc(fmtDate(x.date, { day: 'numeric', month: 'short' }))}</td><td>${esc(x.category)}</td><td class="hide-sm">${esc(x.note || '')}${x.eventId ? ' · ' + esc(evName(x.eventId)) : ''}</td><td class="num">${money(x.amount)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Bu ay gider yok.</td></tr>'}
+    ${exps.length ? `<tr><th colspan="3">Toplam</th><th class="num">${money(cur.gid)}</th></tr>` : ''}</tbody></table>`;
+  else if (tab === 'yil') body = `<table><thead><tr><th>${yy}</th><th class="num hide-sm">İş</th><th class="num">Kapora</th><th class="num">Tahsilat</th><th class="num">Gider</th><th class="num hide-sm">Net</th></tr></thead><tbody>${yearRows.map(r => `<tr data-act="chartMonth" data-k="${r.k}" style="cursor:pointer"><td style="text-transform:capitalize">${new Date(yy, Number(r.k.slice(5)) - 1, 1).toLocaleDateString('tr-TR', { month: 'long' })}</td><td class="num hide-sm">${r.n}</td><td class="num">${money(r.kap)}</td><td class="num">${money(r.all)}</td><td class="num">${money(r.gid)}</td><td class="num hide-sm ${r.all - r.gid < 0 ? 'neg' : ''}">${money(r.all - r.gid)}</td></tr>`).join('')}
+    <tr><th>Toplam</th><th class="num hide-sm">${sum(yearRows, r => r.n)}</th><th class="num">${money(sum(yearRows, r => r.kap))}</th><th class="num">${money(sum(yearRows, r => r.all))}</th><th class="num">${money(sum(yearRows, r => r.gid))}</th><th class="num hide-sm">${money(sum(yearRows, r => r.all - r.gid))}</th></tr></tbody></table>`;
   else body = `<div class="grid g2"><div><h3>Tahsilat yöntemleri</h3><table><tbody>${Object.entries(byMethod).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${money(v)}</td></tr>`).join('') || '<tr><td class="empty">—</td></tr>'}</tbody></table></div>
     <div><h3>Gider kategorileri</h3><table><tbody>${Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${money(v)}</td></tr>`).join('') || '<tr><td class="empty">—</td></tr>'}</tbody></table></div></div>`;
-  return `<div class="head"><div><h1>Kasa</h1><p class="sub">Tahsilat, gider ve aylık rapor</p></div>
+  return `<div class="head"><div><h1>Finans</h1><p class="sub">Kapora, tahsilat, gider ve aylık rapor</p></div>
     <div class="btns"><button class="btn" data-act="newExpense">+ Gider</button><button class="btn gold" data-act="newPayment">+ Tahsilat</button></div></div>
-  <div class="toolbar"><input type="month" value="${mon}" data-input="kasaMonth" style="max-width:220px"><button class="btn" data-act="csv">Excel'e aktar (CSV)</button></div>
-  <div class="grid g4" style="margin-bottom:16px;grid-template-columns:repeat(3,minmax(0,1fr))">
-    <div class="card stat"><div class="k">Tahsilat</div><div class="v gold">${money(inc)}</div></div>
-    <div class="card stat"><div class="k">Gider</div><div class="v">${money(exp)}</div></div>
-    <div class="card stat"><div class="k">Net</div><div class="v ${inc - exp < 0 ? 'neg' : 'pos'}">${money(inc - exp)}</div></div></div>
-  <div class="tabs">${[['ozet', 'Özet'], ['tahsilat', 'Tahsilatlar'], ['gider', 'Giderler'], ['yil', 'Yıllık']].map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="kasaTab" data-k="${k}">${l}</button>`).join('')}</div>
+  <div class="toolbar"><input type="month" value="${mon}" data-input="kasaMonth" style="max-width:220px" aria-label="Ay seçin"><button class="btn" data-act="csv">Excel'e aktar (CSV)</button></div>
+  <p class="m" style="margin:-4px 0 10px;text-transform:capitalize"><b>${esc(monLong(mon))}</b></p>
+  <div class="grid g4" style="margin-bottom:16px">
+    <div class="card stat"><div class="k">Toplam tahsilat</div><div class="v gold">${money(cur.all)}</div></div>
+    <div class="card stat"><div class="k">Alınan kapora</div><div class="v">${money(cur.kap)}</div></div>
+    <div class="card stat"><div class="k">Gider</div><div class="v">${money(cur.gid)}</div></div>
+    <div class="card stat"><div class="k">Net</div><div class="v ${cur.all - cur.gid < 0 ? 'neg' : 'pos'}">${money(cur.all - cur.gid)}</div></div></div>
+  <div class="card" style="margin-bottom:16px"><div class="head" style="margin-bottom:6px"><h2 style="margin:0">${yy} aylık rapor</h2><span class="m">Bir aya dokunun, o ayı açar</span></div><div id="finChart"></div></div>
+  <div class="tabs">${[['ozet', 'Özet'], ['kapora', 'Kaporalar'], ['is', 'İş bazında'], ['tahsilat', 'Tahsilatlar'], ['gider', 'Giderler'], ['yil', 'Yıllık tablo']].map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="kasaTab" data-k="${k}">${l}</button>`).join('')}</div>
   <div class="card">${body}</div>`;
 };
 
@@ -541,23 +618,31 @@ function eventForm(e) {
   const c = e.customerId ? byId('customers', e.customerId) : null;
   const chosen = new Map((e.services || []).map(s => [s.name, s]));
   const catalog = [...st.services]; for (const s of e.services || []) if (!catalog.find(x => x.name === s.name)) catalog.push(s);
+  const kaps = e.id ? eventPayments(e.id).filter(p => p.kind === 'Kapora') : [];
+  const types = !e.type || st.eventTypes.includes(e.type) ? st.eventTypes : [...st.eventTypes, e.type];
+  const extrasOpen = !isNew && ((e.services || []).length || Number(e.discount) || e.guests);
   openModal(`<form data-form="event" data-id="${e.id || ''}">${mhead(isNew ? 'Yeni rezervasyon' : 'Rezervasyonu düzenle')}
     <datalist id="custList">${live('customers').map(x => `<option value="${esc(x.name)}">${esc(x.phone || '')}</option>`).join('')}</datalist>
-    <div class="fr"><div class="f"><label>Müşteri adı *</label><input name="cname" list="custList" required value="${esc(c ? c.name : '')}" data-input="custPick" autocomplete="off"></div>
-    <div class="f"><label>Telefon</label><input name="cphone" type="tel" inputmode="tel" value="${esc(c ? c.phone : '')}" placeholder="05xx xxx xx xx"></div></div>
-    <div class="fr"><div class="f"><label>Etkinlik türü</label><select name="type">${opts(st.eventTypes, e.type || st.eventTypes[0])}</select></div>
-    <div class="f"><label>Durum</label><select name="status">${opts(STATUSES, e.status || 'Kesin')}</select></div></div>
-    <div class="fr3"><div class="f"><label>Tarih *</label><input name="date" type="date" required value="${esc(e.date || today())}"></div>
-    <div class="f"><label>Başlangıç</label><input name="start" type="time" value="${esc(e.start || '')}"></div>
-    <div class="f"><label>Bitiş</label><input name="end" type="time" value="${esc(e.end || '')}"></div></div>
-    <div class="fr3"><div class="f"><label>Kişi sayısı</label><input name="guests" type="number" min="0" inputmode="numeric" value="${esc(e.guests || '')}"></div>
-    <div class="f"><label>Salon</label><select name="salon">${opts(st.salons, e.salon || st.salons[0])}</select></div>
-    <div class="f"><label>Paket / salon ücreti ₺</label><input name="basePrice" inputmode="decimal" value="${esc(moneyInput(e.basePrice))}" placeholder="0"></div></div>
-    <label>Ek hizmetler</label><div class="f">${catalog.map((s, i) => { const on = chosen.has(s.name); return `<div class="svc"><input type="checkbox" name="svc${i}" ${on ? 'checked' : ''} aria-label="${esc(s.name)}"><span>${esc(s.name)}</span><input name="svcp${i}" inputmode="decimal" placeholder="₺" value="${esc(moneyInput(on ? chosen.get(s.name).price : s.price))}" data-name="${esc(s.name)}"></div>`; }).join('')}</div>
-    <div class="fr"><div class="f"><label>İndirim ₺</label><input name="discount" inputmode="decimal" value="${esc(moneyInput(e.discount))}" placeholder="0"></div>
-    ${isNew ? `<div class="f"><label>Kapora (şimdi alınan) ₺</label><input name="deposit" inputmode="decimal" placeholder="0"></div>` : '<div></div>'}</div>
-    ${isNew ? `<div class="f"><label>Kapora ödeme yöntemi</label><select name="depMethod">${opts(METHODS, 'Nakit')}</select></div>` : ''}
+    <div class="f"><label>İş adı</label><input name="title" value="${esc(e.title || '')}" placeholder="ör. Beren & Enes nişanı — boş kalırsa müşteri adı yazılır"></div>
+    <div class="f"><label>Müşteri adı *</label><input name="cname" list="custList" required value="${esc(c ? c.name : '')}" data-input="custPick" autocomplete="off"></div>
+    <div class="fr"><div class="f"><label>Müşteri telefonu</label><input name="cphone" type="tel" inputmode="tel" value="${esc(c ? c.phone : '')}" placeholder="05xx xxx xx xx"></div>
+    <div class="f"><label>Müşteri e-posta</label><input name="cemail" type="email" inputmode="email" autocapitalize="off" value="${esc(c ? c.email || '' : '')}" placeholder="ornek@mail.com"></div></div>
+    <div class="fr"><div class="f"><label>İş türü</label><select name="type">${opts(types, e.type || st.eventTypes[0])}</select></div>
+    <div class="f"><label>Durum</label><select name="status">${STATUSES.map(s => `<option value="${s}" ${s === (e.status || 'Kesin') ? 'selected' : ''}>${sl(s)}</option>`).join('')}</select></div></div>
+    <div class="fr3"><div class="f"><label>Çalışma tarihi *</label><input name="date" type="date" required value="${esc(e.date || today())}"></div>
+    <div class="f"><label>Başlangıç saati</label><input name="start" type="time" value="${esc(e.start || '')}"></div>
+    <div class="f"><label>Bitiş saati</label><input name="end" type="time" value="${esc(e.end || '')}"></div></div>
+    <div class="fr keep"><div class="f"><label>İş bedeli ₺</label><input name="basePrice" inputmode="decimal" value="${esc(moneyInput(e.basePrice))}" placeholder="0"></div>
+    <div class="f"><label>Alınan kapora ₺</label><input name="deposit" inputmode="decimal" value="${esc(moneyInput(kapSum(kaps)))}" placeholder="0" ${kaps.length > 1 ? 'readonly' : ''}></div></div>
+    ${kaps.length > 1 ? '<p class="m" style="margin:-6px 0 12px">Bu işte birden çok kapora kaydı var; tek tek ödeme listesinden düzenlenir.</p>' : ''}
     <div class="f"><label>Notlar</label><textarea name="notes" placeholder="Menü, tema, renkler, özel istekler…">${esc(e.notes || '')}</textarea></div>
+    <details class="more" ${extrasOpen ? 'open' : ''}><summary>Diğer ayrıntılar (isteğe bağlı)</summary>
+      <div class="fr"><div class="f"><label>Kişi sayısı</label><input name="guests" type="number" min="0" inputmode="numeric" value="${esc(e.guests || '')}"></div>
+      <div class="f"><label>Kapora ödeme yöntemi</label><select name="depMethod">${opts(METHODS, (kaps[0] && kaps[0].method) || 'Nakit')}</select></div></div>
+      ${st.salons.length > 1 ? `<div class="f"><label>Salon</label><select name="salon">${opts(st.salons, e.salon || st.salons[0])}</select></div>` : `<input type="hidden" name="salon" value="${esc(e.salon || st.salons[0] || '')}">`}
+      <label>Ek hizmetler (iş bedeline eklenir)</label><div class="f">${catalog.map((s, i) => { const on = chosen.has(s.name); return `<div class="svc"><input type="checkbox" name="svc${i}" ${on ? 'checked' : ''} aria-label="${esc(s.name)}"><span>${esc(s.name)}</span><input name="svcp${i}" inputmode="decimal" placeholder="₺" value="${esc(moneyInput(on ? chosen.get(s.name).price : s.price))}" data-name="${esc(s.name)}"></div>`; }).join('')}</div>
+      <div class="f"><label>İndirim ₺</label><input name="discount" inputmode="decimal" value="${esc(moneyInput(e.discount))}" placeholder="0"></div>
+    </details>
     <div id="conflictBox"></div>
     <div class="mfoot"><button type="button" class="btn" data-act="close">Vazgeç</button><button class="btn pri">Kaydet</button></div></form>`);
 }
@@ -586,31 +671,32 @@ function expenseForm(x) {
 function customerForm(c) {
   openModal(`<form data-form="customer" data-id="${c.id || ''}">${mhead(c.id ? 'Müşteriyi düzenle' : 'Yeni müşteri')}
     <div class="f"><label>Ad soyad *</label><input name="name" required value="${esc(c.name || '')}"></div>
-    <div class="f"><label>Telefon</label><input name="phone" type="tel" value="${esc(c.phone || '')}"></div>
+    <div class="fr"><div class="f"><label>Telefon</label><input name="phone" type="tel" value="${esc(c.phone || '')}"></div>
+    <div class="f"><label>E-posta</label><input name="email" type="email" autocapitalize="off" value="${esc(c.email || '')}"></div></div>
     <div class="f"><label>Notlar</label><textarea name="notes">${esc(c.notes || '')}</textarea></div>
     <div class="mfoot">${c.id ? '<button type="button" class="btn danger" data-act="delCustomer" data-id="' + c.id + '" style="margin-right:auto">Sil</button>' : ''}<button type="button" class="btn" data-act="close">Vazgeç</button><button class="btn pri">Kaydet</button></div></form>`);
 }
 
-function findOrCreateCustomer(name, phone) {
-  name = name.trim(); const p = waPhone(phone);
+function findOrCreateCustomer(name, phone, email = '') {
+  name = name.trim(); phone = phone.trim(); email = email.trim(); const p = waPhone(phone);
   let c = live('customers').find(x => p && waPhone(x.phone) === p) || live('customers').find(x => norm(x.name) === norm(name) && (!p || !x.phone));
   if (c) {
-    if (c.name !== name || (phone && c.phone !== phone)) { c = { ...c, name, phone: phone || c.phone }; upsert('customers', c); }
+    if (c.name !== name || (phone && c.phone !== phone) || (email && c.email !== email)) { c = { ...c, name, phone: phone || c.phone, email: email || c.email || '' }; upsert('customers', c); }
     return c;
   }
-  c = { id: uid(), name, phone: phone.trim(), notes: '', createdAt: Date.now() };
+  c = { id: uid(), name, phone, email, notes: '', createdAt: Date.now() };
   upsert('customers', c); return c;
 }
 
 const FORMS = {
   async event(f, fd) {
     const id = f.dataset.id; const old = id ? byId('events', id) : null;
-    const c = findOrCreateCustomer(fd.get('cname'), fd.get('cphone') || '');
+    const c = findOrCreateCustomer(fd.get('cname'), fd.get('cphone') || '', fd.get('cemail') || '');
     const services = [];
     f.querySelectorAll('.svc').forEach((row, i) => { if (row.querySelector(`[name=svc${i}]`).checked) { const pi = row.querySelector(`[name=svcp${i}]`); services.push({ name: pi.dataset.name, price: parseMoney(pi.value) }); } });
     const type = fd.get('type');
     const e = {
-      ...(old || {}), id: id || uid(), customerId: c.id, type, status: fd.get('status'), date: fd.get('date'),
+      ...(old || {}), id: id || uid(), customerId: c.id, title: String(fd.get('title') || '').trim(), type, status: fd.get('status'), date: fd.get('date'),
       start: fd.get('start'), end: fd.get('end'), guests: fd.get('guests'), salon: fd.get('salon'),
       basePrice: parseMoney(fd.get('basePrice')), discount: parseMoney(fd.get('discount')), services, notes: fd.get('notes').trim()
     };
@@ -626,11 +712,16 @@ const FORMS = {
       return false;
     }
     await upsert('events', e);
-    const dep = parseMoney(fd.get('deposit'));
-    if (!old && dep > 0) {
-      await upsert('payments', { id: uid(), eventId: e.id, amount: dep, date: today(), kind: 'Kapora', method: fd.get('depMethod') || 'Nakit', note: '' });
-      const k = e.tasks.find(t => /kapora/i.test(t.title)); if (k) { k.done = true; await upsert('events', e); }
+    // Alınan kapora: işin tek kapora kaydını oluşturur / günceller / siler
+    const dep = parseMoney(fd.get('deposit')), method = fd.get('depMethod') || 'Nakit';
+    const kaps = eventPayments(e.id).filter(p => p.kind === 'Kapora');
+    if (kaps.length <= 1) {
+      const k = kaps[0];
+      if (dep > 0 && (!k || Number(k.amount) !== dep || k.method !== method))
+        await upsert('payments', { ...(k || { id: uid(), eventId: e.id, date: today(), kind: 'Kapora', note: '' }), amount: dep, method });
+      else if (dep <= 0 && k) await remove('payments', k.id);
     }
+    if (dep > 0) { const t = (e.tasks || []).find(t => /kapora/i.test(t.title)); if (t && !t.done) { t.done = true; await upsert('events', e); } }
     toast(old ? 'Rezervasyon güncellendi' : 'Rezervasyon kaydedildi');
     if (!old) location.hash = '#/etkinlik/' + e.id;
   },
@@ -648,7 +739,7 @@ const FORMS = {
   },
   async customer(f, fd) {
     const old = f.dataset.id ? byId('customers', f.dataset.id) : {};
-    await upsert('customers', { ...old, id: f.dataset.id || uid(), name: fd.get('name').trim(), phone: fd.get('phone').trim(), notes: fd.get('notes').trim() });
+    await upsert('customers', { ...old, id: f.dataset.id || uid(), name: fd.get('name').trim(), phone: fd.get('phone').trim(), email: fd.get('email').trim(), notes: fd.get('notes').trim() });
     toast('Müşteri kaydedildi');
   },
   async addTask(f, fd) {
@@ -724,10 +815,12 @@ const ACT = {
     const e = byId('events', el.dataset.ev); e.tasks = (e.tasks || []).filter(t => t.id !== el.dataset.task); await upsert('events', e); render();
   },
   calDay: el => { UI.calSel = el.dataset.d; const d = parseYmd(el.dataset.d); UI.calY = d.getFullYear(); UI.calM = d.getMonth(); render(); setTimeout(() => document.querySelectorAll('.card')[1]?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30); },
-  calMove: el => { UI.calM += Number(el.dataset.n); if (UI.calM < 0) { UI.calM = 11; UI.calY--; } if (UI.calM > 11) { UI.calM = 0; UI.calY++; } render(); },
+  calMove: el => { UI.calM += Number(el.dataset.n); if (UI.calM < 0) { UI.calM = 11; UI.calY--; } if (UI.calM > 11) { UI.calM = 0; UI.calY++; } render({ keep: true }); },
   calToday: () => { const d = new Date(); UI.calY = d.getFullYear(); UI.calM = d.getMonth(); UI.calSel = today(); render(); },
-  resFilter: el => { UI.resFilter = el.dataset.k; render(); },
-  kasaTab: el => { UI.kasaTab = el.dataset.k; render(); },
+  resFilter: el => { UI.resFilter = el.dataset.k; render({ keep: true }); },
+  kasaTab: el => { UI.kasaTab = el.dataset.k; render({ keep: true }); },
+  chartMonth: el => { UI.kasaMonth = el.dataset.k; render({ keep: true }); },
+  go: el => { location.hash = el.dataset.h; },
   async ghOff() { if (!confirm('GitHub bağlantısı bu cihazdan kaldırılsın mı? Veriler cihazda kalır.')) return; META.gh = { owner: '', repo: '', path: 'data.json', token: '' }; META.lastError = ''; await KV.set('meta', META); render(); updateSyncBadge(); },
   exportJson: () => download(`davetkar-yedek-${today()}.json`, JSON.stringify(S, null, 1), 'application/json'),
   async showBackups() {
@@ -744,7 +837,7 @@ const ACT = {
     for (const p of live('payments').filter(p => p.date.startsWith(mon))) { const e = byId('events', p.eventId); rows.push([p.date, 'Tahsilat', p.kind, p.method, e ? evTitle(e) : '', p.note || '', String(signed(p)).replace('.', ',')]); }
     for (const x of live('expenses').filter(x => x.date.startsWith(mon))) { const e = byId('events', x.eventId); rows.push([x.date, 'Gider', x.category, '', e ? evTitle(e) : '', x.note || '', String(-(Number(x.amount) || 0)).replace('.', ',')]); }
     rows.sort((a, b) => a === rows[0] ? -1 : b === rows[0] ? 1 : a[0].localeCompare(b[0]));
-    download(`davetkar-kasa-${mon}.csv`, '﻿' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n'), 'text/csv');
+    download(`davetkar-finans-${mon}.csv`, '﻿' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n'), 'text/csv');
   }
 };
 async function replaceAll(data) {

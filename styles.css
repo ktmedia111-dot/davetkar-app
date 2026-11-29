@@ -3,6 +3,7 @@
   --gold:#a8833f; --gold-soft:#f1e6d2; --side:#1f1b16; --side-ink:#efe6d8;
   --ok:#3d7a4f; --ok-soft:#e3f0e6; --warn:#a86a12; --warn-soft:#f7ead3;
   --bad:#a63c32; --bad-soft:#f6e0dd; --info:#3b5f8a; --info-soft:#e1e9f3;
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a;
   --r:14px; --shadow:0 1px 2px rgba(31,27,22,.06),0 4px 14px rgba(31,27,22,.05);
 }
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
@@ -10,6 +11,7 @@
   --gold:#d1aa62; --gold-soft:#3a2f1f; --side:#0e0c0a;
   --ok:#7cc48f; --ok-soft:#1f3326; --warn:#e2a64e; --warn-soft:#3a2c17;
   --bad:#e48a80; --bad-soft:#3d2220; --info:#8fb3e0; --info-soft:#1f2b3a;
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70;
 }}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
@@ -78,6 +80,8 @@ label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px;font-wei
 .f{margin-bottom:12px}
 .fr{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .fr3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+.fr>*,.fr3>*{min-width:0}
+input[type=date],input[type=time]{min-width:0;-webkit-appearance:none;appearance:none;min-height:44px}
 .check{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line);color:var(--ink);font-size:15px;margin:0;font-weight:400}
 .check:first-child{border-top:0}
 .check input{width:20px;height:20px;flex:none;accent-color:var(--gold)}
@@ -89,12 +93,29 @@ label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px;font-wei
 .infobox ol{margin:6px 0 0;padding-left:20px}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;font-size:14px}
 .kv dt{color:var(--muted)}.kv dd{margin:0;font-weight:550}
-.money{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:4px 0 14px}
+.money{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:4px 0 14px}
 .money div{background:var(--bg);border-radius:10px;padding:10px}
 .money small{color:var(--muted);display:block;font-size:12px}
 .money b{font-size:17px;font-variant-numeric:tabular-nums}
 .bar{height:6px;border-radius:9px;background:var(--line);overflow:hidden;margin-top:6px}
 .bar i{display:block;height:100%;background:var(--gold)}
+details.more{border:1px solid var(--line);border-radius:12px;padding:0 12px;margin-bottom:12px}
+details.more summary{cursor:pointer;padding:12px 0;font-weight:600;color:var(--muted)}
+details.more[open]{padding-bottom:4px}
+/* finans grafiği */
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-bottom:6px}
+.legend i,.tip i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.s1{background:var(--s1);fill:var(--s1)}.s2{background:var(--s2);fill:var(--s2)}.s3{background:var(--s3);fill:var(--s3)}
+.chart{position:relative}
+.chart svg{display:block;max-width:100%;overflow:visible}
+.chart .grid{stroke:var(--line);stroke-width:1}
+.chart .base{stroke:var(--muted);stroke-width:1;opacity:.5}
+.chart .ax{fill:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.chart .ax.on{fill:var(--ink);font-weight:700}
+.chart .selbg{fill:var(--gold-soft)}
+.chart .hit{fill:transparent;cursor:pointer}
+.tip{position:absolute;pointer-events:none;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.6;white-space:nowrap;z-index:5;box-shadow:0 6px 20px rgba(0,0,0,.15)}
+.tip b{font-variant-numeric:tabular-nums}
 /* calendar */
 .cal-head{display:flex;align-items:center;gap:8px;margin-bottom:12px}
 .cal-head h2{margin:0;flex:1;text-transform:capitalize}
@@ -148,11 +169,14 @@ dialog::backdrop{background:rgba(20,16,12,.45)}
   .day{min-height:54px;padding:4px}
   .day .ev{display:none}.day .dots{display:flex}
   .fr3{grid-template-columns:1fr 1fr}
+  .fr3>.f:first-child{grid-column:1/-1}
+  .money{grid-template-columns:repeat(2,1fr)}
   .money b{font-size:15px}
   .hide-sm{display:none}
   dialog{width:100vw;max-width:100vw;max-height:92vh;margin:auto 0 0;border-radius:18px 18px 0 0}
   #modalBody{padding:18px 16px calc(18px + env(safe-area-inset-bottom))}
 }
+@media (max-width:440px){.fr:not(.keep){grid-template-columns:1fr;gap:0}}
 @media print{
   .side,.fab,.no-print,.toast{display:none!important}
   body,.card{background:#fff;color:#000;box-shadow:none}
