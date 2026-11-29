@@ -102,6 +102,9 @@ input[type=date],input[type=time]{min-width:0;-webkit-appearance:none;appearance
 details.more{border:1px solid var(--line);border-radius:12px;padding:0 12px;margin-bottom:12px}
 details.more summary{cursor:pointer;padding:12px 0;font-weight:600;color:var(--muted)}
 details.more[open]{padding-bottom:4px}
+.wa-preview{white-space:pre-wrap;background:#e7f6ea;color:#163d24;border-radius:12px 12px 12px 2px;padding:12px 14px;font-size:14px;line-height:1.5;max-height:40vh;overflow:auto}
+.wa-card h3{font-size:14px;color:var(--muted);font-weight:600}
+.wa-card .row .btn{flex:none}
 /* finans grafiği */
 .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-bottom:6px}
 .legend i,.tip i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}

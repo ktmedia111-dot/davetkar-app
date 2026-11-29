@@ -3,7 +3,7 @@
    Dış kütüphane yok: yıllarca bakım gerektirmeden çalışması için düz JavaScript. */
 'use strict';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const SCHEMA = 1;
 const COLLS = ['customers', 'events', 'payments', 'expenses'];
 const STATUSES = ['Opsiyon', 'Kesin', 'Tamamlandı', 'İptal'];
@@ -12,6 +12,14 @@ const STATUS_LABEL = { Opsiyon: 'Anlaşma aşamasında', Kesin: 'Anlaşma yapıl
 const sl = s => STATUS_LABEL[s] || s;
 const METHODS = ['Nakit', 'Kredi kartı', 'Havale/EFT'];
 const KINDS = ['Kapora', 'Ara ödeme', 'Kalan ödeme', 'İade'];
+// WhatsApp mesaj şablonları — Ayarlar'dan değiştirilebilir. {alan} yerine kayıttaki bilgi yazılır.
+const WA_DEFAULTS = {
+  bilgi: 'Merhaba {musteri}, {isletme} olarak {tur} rezervasyonunuzu onaylıyoruz 🤍\n📅 {tarih} {saat}\n💰 İş bedeli: {bedel}\n✅ Alınan kapora: {kapora}\n⏳ Kalan: {kalan}\n📍 {adres}\nBizi tercih ettiğiniz için teşekkür ederiz ✨',
+  hatirlat: 'Merhaba {musteri}, {tarih} {saat} tarihindeki {tur} etkinliğinizi hatırlatmak isteriz. Sizi ağırlamak için sabırsızlanıyoruz ✨\n⏳ Kalan ödeme: {kalan}\n📍 {adres}\n{isletme} · {telefon}',
+  odeme: 'Merhaba {musteri}, {tarih} tarihli {tur} etkinliğiniz için kalan ödemeniz {kalan}. Bilginize sunarız.\n{isletme} · {telefon}'
+};
+const WA_LABELS = { bilgi: 'Rezervasyon bilgisi', hatirlat: 'Etkinlik hatırlatma', odeme: 'Ödeme hatırlatma' };
+const WA_FIELDS = '{musteri} {is} {tur} {tarih} {saat} {kisi} {bedel} {kapora} {odenen} {kalan} {isletme} {adres} {telefon}';
 
 const DEFAULT_SETTINGS = () => ({
   updatedAt: 0,
@@ -26,6 +34,8 @@ const DEFAULT_SETTINGS = () => ({
     { name: 'İkram menüsü', price: 0 }
   ],
   expenseCats: ['Kira', 'Personel', 'Malzeme', 'Pasta', 'Dekor / çiçek', 'Fatura', 'Reklam', 'Vergi', 'Diğer'],
+  waTemplates: { ...WA_DEFAULTS },
+  reminderDays: 3,
   taskTemplates: {
     'Genel': ['Kapora alındı', 'Menü ve ikram netleşti', 'Dekor / arka fon planlandı', 'Pasta siparişi verildi',
       'Ekip ve personel ayarlandı', 'Müşteriye 3 gün önce hatırlatma', 'Salon hazırlığı yapıldı', 'Kalan ödeme alındı'],
@@ -306,6 +316,17 @@ function evRow(e, opts = {}) {
       <div class="m ${bal > 0 ? 'neg' : ''}">${bal > 0 ? 'Kalan ' + money(bal) : (e.status === 'İptal' ? '' : 'Ödendi')}</div></div></a>`;
 }
 
+function waCard() {
+  const due = dueReminders(), info = missingInfo().filter(e => !due.includes(e));
+  if (!due.length && !info.length) return '';
+  const row = (e, kind, label) => `<div class="row"><div class="date-chip"><b>${parseYmd(e.date).getDate()}</b><small>${esc(parseYmd(e.date).toLocaleDateString('tr-TR', { month: 'short' }))}</small></div>
+    <a class="grow" href="#/etkinlik/${e.id}" style="text-decoration:none"><div class="t">${esc(evTitle(e))}</div><div class="m">${esc(custOf(e).phone || 'telefon yok')}</div></a>${waBtn(e, kind, label)}</div>`;
+  return `<div class="card wa-card"><h2>WhatsApp — gönderilecekler</h2>
+    ${due.length ? `<h3>Hatırlatma zamanı gelenler <span class="m">(${remindDays()} gün kala)</span></h3><div class="list">${due.map(e => row(e, 'hatirlat', 'Hatırlat')).join('')}</div>` : ''}
+    ${info.length ? `<h3 style="margin-top:${due.length ? 14 : 0}px">Rezervasyon bilgisi gönderilmeyenler</h3><div class="list">${info.slice(0, 8).map(e => row(e, 'bilgi', 'Gönder')).join('')}</div>${info.length > 8 ? `<p class="m">+${info.length - 8} iş daha</p>` : ''}` : ''}
+  </div>`;
+}
+
 VIEWS.pano = () => {
   const t = today(), mon = t.slice(0, 7);
   const evs = live('events');
@@ -330,6 +351,7 @@ VIEWS.pano = () => {
   <div class="grid g2">
     <div class="card"><h2>Yaklaşan etkinlikler <span class="m">(30 gün)</span></h2><div class="list">${upcoming.map(e => evRow(e, { tasks: true })).join('') || '<div class="empty">Önümüzdeki 30 günde etkinlik yok.</div>'}</div></div>
     <div class="grid" style="align-content:start">
+      ${waCard()}
       <div class="card"><h2>Bu haftanın yapılacakları</h2><div class="list">${tasks.slice(0, 12).map(({ e, k }) => `
         <label class="check"><input type="checkbox" data-act="toggleTask" data-ev="${e.id}" data-task="${k.id}"><span class="grow"><b>${esc(k.title)}</b><br><small class="m">${esc(evTitle(e))} · ${esc(fmtDate(e.date, { day: 'numeric', month: 'short' }))}</small></span></label>`).join('') || '<div class="empty">Bu hafta bekleyen görev yok.</div>'}
         ${tasks.length > 12 ? `<div class="m" style="padding-top:8px">+${tasks.length - 12} görev daha</div>` : ''}</div></div>
@@ -427,23 +449,42 @@ VIEWS.etkinlik = id => {
         <div class="list">${(e.tasks || []).map(k => `<label class="check ${k.done ? 'done' : ''}"><input type="checkbox" ${k.done ? 'checked' : ''} data-act="toggleTask" data-ev="${e.id}" data-task="${k.id}"><span class="grow">${esc(k.title)}</span><button class="btn sm no-print" data-act="delTask" data-ev="${e.id}" data-task="${k.id}" aria-label="Görevi sil">×</button></label>`).join('') || '<div class="empty">Görev yok.</div>'}</div>
         <form class="toolbar no-print" style="margin:12px 0 0" data-form="addTask" data-ev="${e.id}"><input name="title" placeholder="Yeni görev ekle…" required><button class="btn">Ekle</button></form>
       </div>
-      <div class="card no-print"><h2>WhatsApp</h2>${c.phone ? `<div class="btns">
-        <a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'bilgi')}">Rezervasyon bilgisi</a>
-        <a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'hatirlat')}">Etkinlik hatırlatma</a>
-        ${bal > 0 ? `<a class="btn wa" target="_blank" rel="noopener" href="${waLink(e, 'odeme')}">Ödeme hatırlatma</a>` : ''}</div>` : '<p class="m">Müşterinin telefonu yok.</p>'}</div>
+      <div class="card no-print"><h2>WhatsApp</h2>${c.phone ? `<div class="list">
+        ${['bilgi', 'hatirlat', ...(bal > 0 ? ['odeme'] : [])].map(k => `<div class="row"><div class="grow"><div class="t">${WA_LABELS[k]}</div>${sentNote(waSentAt(e, k))}${k === 'hatirlat' && !waSentAt(e, k) ? `<small class="m"> · ${esc(fmtDate(addDays(e.date, -remindDays()), { day: 'numeric', month: 'short' }))} günü gönderilmeli</small>` : ''}</div>${waBtn(e, k, waSentAt(e, k) ? 'Tekrar gönder' : 'Gönder')}</div>`).join('')}</div>` : '<p class="m">Müşterinin telefonu yok. <a href="#" data-act="editEvent" data-id="' + e.id + '">Telefon ekle</a></p>'}</div>
       <div class="card no-print"><h2>Durum</h2><div class="btns">${STATUSES.map(s => `<button class="btn sm ${e.status === s ? 'pri' : ''}" data-act="setStatus" data-id="${e.id}" data-s="${s}">${sl(s)}</button>`).join('')}</div>
         <p style="margin:14px 0 0"><button class="btn sm danger" data-act="delEvent" data-id="${e.id}">Rezervasyonu sil</button></p></div>
     </div>
   </div>`;
 };
-function waLink(e, kind) {
-  const c = custOf(e), st = S.settings, bal = eventBalance(e);
-  const when = `${fmtDate(e.date, { day: 'numeric', month: 'long', year: 'numeric', weekday: 'long' })}${e.start ? ' saat ' + e.start : ''}`;
-  let msg;
-  if (kind === 'bilgi') msg = `Merhaba ${c.name}, ${st.bizName} olarak ${e.type} rezervasyonunuzu onaylıyoruz.\n📅 ${when}\n👥 ${e.guests || '-'} kişi\n💰 İş bedeli: ${money(eventTotal(e))}\n✅ Alınan kapora: ${money(kapSum(eventPayments(e.id)))}\n✅ Toplam ödenen: ${money(eventPaid(e.id))}\n⏳ Kalan: ${money(bal)}\n📍 ${st.bizAddress}\nBizi tercih ettiğiniz için teşekkür ederiz ✨`;
-  else if (kind === 'hatirlat') msg = `Merhaba ${c.name}, ${when} tarihindeki ${e.type} etkinliğinizi hatırlatmak isteriz. Sizi ağırlamak için sabırsızlanıyoruz ✨\n📍 ${st.bizAddress}\n${st.bizName}`;
-  else msg = `Merhaba ${c.name}, ${when} tarihli ${e.type} etkinliğiniz için kalan ödemeniz ${money(bal)}'dir. Bilginize sunarız.\n${st.bizName}`;
-  return `https://wa.me/${waPhone(c.phone)}?text=${encodeURIComponent(msg)}`;
+function waMessage(e, kind) {
+  const c = custOf(e), st = S.settings;
+  const tpl = (st.waTemplates && st.waTemplates[kind]) || WA_DEFAULTS[kind];
+  const vals = {
+    musteri: c.name, is: evTitle(e), tur: e.type,
+    tarih: fmtDate(e.date, { day: 'numeric', month: 'long', year: 'numeric', weekday: 'long' }),
+    saat: e.start ? 'saat ' + e.start : '', kisi: e.guests || '-',
+    bedel: money(eventTotal(e)), kapora: money(kapSum(eventPayments(e.id))), odenen: money(eventPaid(e.id)), kalan: money(Math.max(0, eventBalance(e))),
+    isletme: st.bizName, adres: st.bizAddress, telefon: st.bizPhone
+  };
+  return tpl.replace(/\{(\w+)\}/g, (m, k) => k in vals ? vals[k] : m).replace(/[ \t]+\n/g, '\n').replace(/ {2,}/g, ' ').trim();
+}
+const waLink = (e, kind) => `https://wa.me/${waPhone(custOf(e).phone)}?text=${encodeURIComponent(waMessage(e, kind))}`;
+const waSentAt = (e, kind) => (e.wa || {})[kind];
+function waBtn(e, kind, label = WA_LABELS[kind], cls = 'btn wa sm') {
+  if (!custOf(e).phone) return `<button class="btn sm" data-act="editEvent" data-id="${e.id}">Telefon ekle</button>`;
+  return `<a class="${cls}" target="_blank" rel="noopener" href="${waLink(e, kind)}" data-act="waSent" data-pass="1" data-id="${e.id}" data-kind="${kind}">${esc(label)}</a>`;
+}
+const sentNote = ts => ts ? `<small class="m">✓ ${esc(new Date(ts).toLocaleString('tr-TR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))} gönderildi</small>` : '<small class="m">Gönderilmedi</small>';
+const remindDays = () => { const n = parseInt(S.settings.reminderDays, 10); return Number.isFinite(n) && n >= 0 ? n : 3; };
+// Hatırlatma zamanı gelmiş, anlaşması yapılmış ve henüz hatırlatılmamış işler
+const dueReminders = () => { const t = today(), lim = addDays(t, remindDays()); return live('events').filter(e => e.status === 'Kesin' && e.date >= t && e.date <= lim && !waSentAt(e, 'hatirlat')).sort(sortEv); };
+const missingInfo = () => { const t = today(); return live('events').filter(e => e.status === 'Kesin' && e.date >= t && !waSentAt(e, 'bilgi')).sort(sortEv); };
+function waPrompt(id) {
+  const e = byId('events', id); if (!e || !custOf(e).phone) return;
+  openModal(`${mhead('Rezervasyon kaydedildi ✓')}
+    <p style="margin-top:0">Müşteriye WhatsApp'tan rezervasyon bilgisi gönderilsin mi? Mesaj hazır açılır, siz “gönder”e basarsınız.</p>
+    <div class="wa-preview">${esc(waMessage(e, 'bilgi'))}</div>
+    <div class="mfoot"><button type="button" class="btn" data-act="close">Şimdi değil</button>${waBtn(e, 'bilgi', 'WhatsApp ile gönder', 'btn wa')}</div>`);
 }
 
 VIEWS.musteriler = () => {
@@ -602,6 +643,10 @@ VIEWS.ayarlar = () => {
         <h3 style="margin-top:6px">İş akışı şablonları</h3><p class="m" style="margin-top:-4px">Yeni rezervasyonda türüne göre görev listesi otomatik oluşur; türün şablonu yoksa “Genel” kullanılır.</p>
         ${tpl.map(([k, v]) => `<div class="f"><label>${esc(k)}</label><textarea name="tpl:${esc(k)}">${esc(v.join('\n'))}</textarea></div>`).join('')}
         <div class="f"><label>Yeni şablon ekle — tür adı</label><input name="newTplName" placeholder="ör. Nişan"></div>
+        <h3 style="margin-top:16px">WhatsApp mesajları</h3>
+        <p class="m" style="margin-top:-4px">Kullanılabilir alanlar: ${esc(WA_FIELDS)}</p>
+        <div class="f"><label>Hatırlatma kaç gün önce gönderilsin</label><input name="reminderDays" type="number" min="0" max="30" inputmode="numeric" value="${esc(remindDays())}" style="max-width:120px"></div>
+        ${Object.keys(WA_DEFAULTS).map(k => `<div class="f"><label>${WA_LABELS[k]}</label><textarea name="wa:${k}" style="min-height:120px">${esc((st.waTemplates || {})[k] || WA_DEFAULTS[k])}</textarea></div>`).join('')}
         <button class="btn pri">Kaydet</button></form>
     </div>
   </div>`;
@@ -724,6 +769,7 @@ const FORMS = {
     if (dep > 0) { const t = (e.tasks || []).find(t => /kapora/i.test(t.title)); if (t && !t.done) { t.done = true; await upsert('events', e); } }
     toast(old ? 'Rezervasyon güncellendi' : 'Rezervasyon kaydedildi');
     if (!old) location.hash = '#/etkinlik/' + e.id;
+    if (e.status === 'Kesin' && !waSentAt(e, 'bilgi') && (!old || old.status !== 'Kesin')) setTimeout(() => waPrompt(e.id), 120);
   },
   async payment(f, fd) {
     const amount = parseMoney(fd.get('amount')); if (amount <= 0) { toast('Tutar girin'); return false; }
@@ -765,6 +811,8 @@ const FORMS = {
     const nn = String(fd.get('newTplName') || '').trim(); if (nn && !tt[nn]) tt[nn] = [...(tt['Genel'] || [])];
     if (!tt['Genel']) tt['Genel'] = DEFAULT_SETTINGS().taskTemplates['Genel'];
     st.taskTemplates = tt;
+    st.waTemplates = {}; for (const k of Object.keys(WA_DEFAULTS)) { const v = String(fd.get('wa:' + k) || '').trim(); st.waTemplates[k] = v || WA_DEFAULTS[k]; }
+    { const n = parseInt(fd.get('reminderDays'), 10); st.reminderDays = Number.isFinite(n) ? Math.max(0, Math.min(30, n)) : 3; }
     await saveSettings(); toast('Ayarlar kaydedildi');
   }
 };
@@ -799,9 +847,18 @@ const ACT = {
     await remove('events', el.dataset.id); location.hash = '#/rezervasyonlar'; toast('Silindi');
   },
   async setStatus(el) {
-    const e = byId('events', el.dataset.id); e.status = el.dataset.s;
+    const cur = byId('events', el.dataset.id); const e = { ...cur, status: el.dataset.s };
     if (e.status === 'Tamamlandı' && eventBalance(e) > 0 && !confirm(`Kalan bakiye ${money(eventBalance(e))}. Yine de tamamlandı olarak işaretlensin mi?`)) return;
-    await upsert('events', e); render();
+    await upsert('events', e); render({ keep: true });
+    if (e.status === 'Kesin' && cur.status !== 'Kesin' && !waSentAt(e, 'bilgi')) waPrompt(e.id);
+  },
+  async waSent(el) {
+    // Bağlantı WhatsApp'ı açar; burada yalnızca “gönderildi” işaretlenir
+    const e = byId('events', el.dataset.id); if (!e) return; const kind = el.dataset.kind;
+    e.wa = { ...(e.wa || {}), [kind]: Date.now() };
+    if (kind === 'hatirlat') for (const t of e.tasks || []) if (/hatırlat/i.test(t.title)) t.done = true;
+    await upsert('events', e);
+    setTimeout(() => { closeModal(); render({ keep: true }); }, 400);
   },
   async toggleTask(el, ev) {
     ev.stopPropagation();
@@ -857,7 +914,7 @@ function download(name, text, type) {
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const fn = ACT[el.dataset.act]; if (!fn) return;
-  if (el.tagName !== 'INPUT') e.preventDefault();
+  if (el.tagName !== 'INPUT' && !el.dataset.pass) e.preventDefault();
   fn(el, e);
 });
 document.addEventListener('submit', async e => {
